@@ -659,6 +659,10 @@ def _get_llm_client(agent_type: str = "ingestion_agent", model: Optional[str] = 
                         instance_id,
                         e,
                     )
+            if json_mode and (response.finish_reason or "").lower() in {"length", "max_tokens"}:
+                raise ValueError(
+                    f"LLM response truncated (finish_reason={response.finish_reason})"
+                )
             return response.content
 
     return _LLMClientWrapper(manager)
