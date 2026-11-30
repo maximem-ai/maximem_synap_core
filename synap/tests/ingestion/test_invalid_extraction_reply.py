@@ -41,6 +41,8 @@ async def extract(reply, monkeypatch):
     '{"extracted": [{"content": "The user prefers dark mode"}',
     '{"extracted": "not a list"}',
     '{"extracted": [{"type": "facts"}]}',
+    '{"extracted": [{"content": "The user prefers dark mode"}]}',
+    '{"extracted": [{"type": "unknown", "content": "The user prefers dark mode"}]}',
 ])
 @pytest.mark.asyncio
 async def test_invalid_extraction_reply_fails_instead_of_returning_no_memories(invalid_reply, monkeypatch):
@@ -51,6 +53,15 @@ async def test_invalid_extraction_reply_fails_instead_of_returning_no_memories(i
 @pytest.mark.asyncio
 async def test_valid_empty_extraction_can_complete(monkeypatch):
     output = await extract('{"extracted": []}', monkeypatch)
+    assert output.memories == []
+
+
+@pytest.mark.asyncio
+async def test_unrequested_known_type_is_still_ignored(monkeypatch):
+    output = await extract(
+        '{"extracted": [{"type": "preferences", "content": "The user prefers dark mode"}]}',
+        monkeypatch,
+    )
     assert output.memories == []
 
 

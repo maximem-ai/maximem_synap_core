@@ -1478,6 +1478,15 @@ class Stage3Extractor:
             })
 
         raw_items = self._parse_merged_extraction(response)
+        known_types = {memory_type.value for memory_type in MemoryType}
+        if raw_items and not any(
+            str(item.get("type", "")).strip().lower() in known_types
+            or custom_categories.canonical_name(item.get("type")) in custom_names
+            for item in raw_items
+        ):
+            # Known but unrequested types are still filtered below; an all-unknown
+            # reply is malformed, not a valid empty extraction.
+            raise ValueError("Invalid LLM extraction response: no recognized memory types")
 
         # Assistant-recall profile: a second call that only hunts quotations.
         #
