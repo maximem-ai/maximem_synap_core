@@ -17,13 +17,17 @@ reference (issue #74) with:
    Rule 2 (new): records on a causal chain never supersede each other --
    causes and effects are append-only. The cost of a wrong supersede is
    asymmetric: erasing a cause breaks the whole chain's explanation, while
-   missing an effect can be added later. Default strict. If the caller
-   omits the causal index, rule 2 degrades -- that degradation is logged,
-   never silent.
+   missing an effect can be added later. Default strict, fail-closed: a
+   caller who omits the causal index cannot retire an event-aware row at
+   all -- the refusal is logged, never silent. Legacy rows (no event_id)
+   keep the #74 behavior when no index is supplied, and are still checked
+   against the reverse index when one is.
 
-4. READ -- query by any dimension combination; every row is labeled per
-   dimension, never silently merged. A cause-root query walks `caused_by`
-   recursively and labels each row with its chain depth.
+4. READ -- query by any dimension combination, including causality; every
+   row is labeled per dimension, never silently merged. A cause-root query
+   walks `caused_by` recursively and labels each row with its chain depth;
+   every live saying of an event on the chain is returned at that event's
+   depth.
 
 Scope note: `content_anchor` is carried and labeled, but this reference
 does NOT implement anchor resolution (deciding whether two sayings
@@ -103,10 +107,17 @@ class EventMemory:
 
 
 def build_causal_index(memories: List[EventMemory]) -> Dict[str, Set[str]]:
-    """event_id -> set of its direct causes. Legacy rows (event_id=None)
-    are their own event keyed by memory_id, so old data keeps working."""
+    """event_id -> set of its direct causes, from LIVE rows only.
+
+    A superseded row's `caused_by` is history: a corrected saying that
+    dropped a mistaken cause must not keep that link alive in the index,
+    or the gate would go on protecting a cause nothing live refers to.
+    Legacy rows (event_id=None) are their own event keyed by memory_id,
+    so old data keeps working."""
     index: Dict[str, Set[str]] = {}
     for m in memories:
+        if m.superseded_by is not None:
+            continue
         key = m.event_id or m.memory_id
         index.setdefault(key, set()).update(m.caused_by)
     return index
@@ -115,11 +126,16 @@ def build_causal_index(memories: List[EventMemory]) -> Dict[str, Set[str]]:
 def cause_chain(memories: List[EventMemory],
                 root_event: str) -> List[Tuple[EventMemory, int]]:
     """Walk `caused_by` recursively from `root_event`; return
-    (row, chain_depth) pairs. Depth 0 = the root event itself."""
+    (row, chain_depth) pairs. Depth 0 = the root event itself.
+
+    Every LIVE row of an event on the chain is returned at that event's
+    depth -- a superseded saying never hides its live replacement, and
+    multiple live sayings of one event all survive."""
     index = build_causal_index(memories)
-    by_event: Dict[str, EventMemory] = {}
+    live_by_event: Dict[str, List[EventMemory]] = {}
     for m in memories:
-        by_event.setdefault(m.event_id or m.memory_id, m)
+        if m.superseded_by is None:
+            live_by_event.setdefault(m.event_id or m.memory_id, []).append(m)
     out: List[Tuple[EventMemory, int]] = []
     seen: Set[str] = set()
     queue = deque([(root_event, 0)])
@@ -128,8 +144,7 @@ def cause_chain(memories: List[EventMemory],
         if event in seen:
             continue
         seen.add(event)
-        row = by_event.get(event)
-        if row is not None and row.superseded_by is None:
+        for row in live_by_event.get(event, ()):
             out.append((row, depth))
         for cause in sorted(index.get(event, ())):
             if cause not in seen:
@@ -152,24 +167,29 @@ def can_supersede(new: EventMemory, old: EventMemory,
     append-only -- it can never be retired, only enriched. Asymmetric cost:
     erasing a cause breaks the whole chain's explanation, while adding a
     missing effect (or a corrected wording as a new row) is cheap. The
-    check uses the reverse index: if any row lists `old.event_id` in its
+    check uses the reverse index: if any live row lists the old row's
+    event key (`event_id`, or `memory_id` for a legacy row) in its
     `caused_by`, the answer is no.
 
-    If `causal_index` is omitted, rule 2 cannot be evaluated; that
-    degradation is logged so it never happens silently.
+    Fail-closed: if `causal_index` is omitted, rule 2 cannot be evaluated,
+    so an event-aware row can never be retired on such a call -- the
+    refusal is logged so it never happens silently. A legacy row (no
+    event_id) keeps the #74 behavior on an index-less call.
     """
     if old.environment != new.environment:
         return False
-    if old.event_id:
-        if causal_index is None:
+    old_key = old.event_id or old.memory_id
+    if causal_index is None:
+        if old.event_id is not None:
             logger.warning(
                 "can_supersede_causal_index_missing old_event=%r -- "
-                "rule 2 skipped, caller should pass build_causal_index() output",
-                old.event_id)
-        else:
-            for causes in causal_index.values():
-                if old.event_id in causes:
-                    return False
+                "refusing: rule 2 cannot be evaluated, pass "
+                "build_causal_index() output", old.event_id)
+            return False
+        return True
+    for causes in causal_index.values():
+        if old_key in causes:
+            return False
     return True
 
 
@@ -180,16 +200,18 @@ def can_supersede(new: EventMemory, old: EventMemory,
 def query(memories: List[EventMemory],
           environment: Optional[str] = None,
           temporal_category: Optional[str] = None,
-          entity: Optional[str] = None
+          entity: Optional[str] = None,
+          caused_by: Optional[str] = None
           ) -> List[Tuple[EventMemory, Dict[str, str]]]:
     """Return (row, dimension_labels) pairs.
 
     Each provided dimension filters; every returned row carries a label per
     dimension (its effective value), so the caller can prefer the specific
     one. Unprovided dimensions return everything, labeled -- staging and
-    production stay two sayings, cause and effect stay two rows.
-    Superseded rows are hidden, exactly like retrieval hides superseded
-    rows today.
+    production stay two sayings, cause and effect stay two rows. The
+    `caused_by` filter selects direct effects: rows whose `caused_by` lists
+    the given event. Superseded rows are hidden, exactly like retrieval
+    hides superseded rows today.
     """
     wanted_env = normalize_environment(environment)
     out = []
@@ -201,6 +223,8 @@ def query(memories: List[EventMemory],
         if temporal_category is not None and m.temporal_category != temporal_category:
             continue
         if entity is not None and entity not in m.entities:
+            continue
+        if caused_by is not None and caused_by not in m.caused_by:
             continue
         out.append((m, {
             "time": m.temporal_category,
@@ -270,7 +294,8 @@ def _tests() -> None:
                            caused_by=("evt-not-yet-recorded",))
     assert dangling.caused_by == ("evt-not-yet-recorded",)
     assert build_causal_index([dangling])["evt-retry-storm"] == {"evt-not-yet-recorded"}
-    # 8. Missing causal index: rule 2 degrades loudly, not silently.
+    # 8. Missing causal index: fail-closed. An event-aware row can never be
+    #    retired on an index-less call, and the refusal is logged.
     import io
     buf = io.StringIO()
     probe = logging.StreamHandler(buf)
@@ -278,10 +303,45 @@ def _tests() -> None:
     anchor_logger = logging.getLogger("synap.event_anchor")
     anchor_logger.addHandler(probe)
     try:
-        assert can_supersede(rewrite, deploy), "no index: rule 1 still applies"
+        assert not can_supersede(rewrite, deploy), \
+            "no index: event-aware cause cannot be verified, refuse"
+        assert can_supersede(legacy_new, legacy_old), \
+            "no index: legacy row keeps #74 behavior"
     finally:
         anchor_logger.removeHandler(probe)
-    assert "causal_index_missing" in buf.getvalue(), "degradation must be logged"
+    assert "causal_index_missing" in buf.getvalue(), "refusal must be logged"
+    # 9. A superseded saying never hides its live replacement: the chain
+    #    returns the live row at the event's depth, and every live saying
+    #    of one event survives.
+    deploy_old = EventMemory("e0", "deploy 42 shipped to staging (draft wording)",
+                             event_id="evt-deploy-42", content_anchor="deploy-42-config-change",
+                             environment="staging", superseded_by="e1")
+    chain2 = cause_chain([deploy_old, deploy, bug, fix], "evt-hotfix-43")
+    ids2 = [m.memory_id for m, _ in chain2]
+    assert "e0" not in ids2 and "e1" in ids2, ids2
+    assert dict((m.memory_id, d) for m, d in chain2)["e1"] == 2
+    # 10. Legacy causes are protected too: a live row may reference a
+    #     legacy row's memory_id as its cause.
+    legacy_dep = EventMemory("l3", "the trailing field came from the legacy gateway",
+                             environment="staging", caused_by=("l1",))
+    legacy_index = build_causal_index([legacy_old, legacy_new, legacy_dep])
+    assert not can_supersede(legacy_new, legacy_old, legacy_index), \
+        "depended-on legacy cause must not be retired"
+    # 11. A corrected saying that dropped a mistaken cause un-protects it:
+    #     the index is built from live rows only.
+    mistaken = EventMemory("m1", "the cache was the cause of the 500s",
+                           event_id="evt-cache-blame", environment="staging")
+    leaf_old = EventMemory("m2", "the 500s followed the cache flush",
+                           event_id="evt-outage-7", environment="staging",
+                           caused_by=("evt-cache-blame",), superseded_by="e2")
+    clean_index = build_causal_index([mistaken, leaf_old, bug])
+    assert can_supersede(EventMemory("m3", "cache blame corrected: it was the config",
+                                     event_id="evt-cache-blame", environment="staging"),
+                         mistaken, clean_index), \
+        "a dropped cause link no longer protects the cause"
+    # 12. The causality filter selects direct effects of an event.
+    effects = query([deploy, bug, fix], caused_by="evt-deploy-42")
+    assert [m.memory_id for m, _ in effects] == ["e2"], effects
     print("all event-anchor four-dimension tests passed")
 
 
