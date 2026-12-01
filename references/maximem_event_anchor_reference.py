@@ -17,11 +17,18 @@ reference (issue #74) with:
    Rule 2 (new): records on a causal chain never supersede each other --
    causes and effects are append-only. The cost of a wrong supersede is
    asymmetric: erasing a cause breaks the whole chain's explanation, while
-   missing an effect can be added later. Default strict.
+   missing an effect can be added later. Default strict. If the caller
+   omits the causal index, rule 2 degrades -- that degradation is logged,
+   never silent.
 
 4. READ -- query by any dimension combination; every row is labeled per
    dimension, never silently merged. A cause-root query walks `caused_by`
    recursively and labels each row with its chain depth.
+
+Scope note: `content_anchor` is carried and labeled, but this reference
+does NOT implement anchor resolution (deciding whether two sayings
+describe the same event). That judgment belongs to the classifier, the
+same way SUPERSEDE/ENRICH does; the field only gives it a place to land.
 
 Compatibility: all new fields are optional. Rows without them behave
 exactly like the #74 reference (an old row is treated as a single event
@@ -147,13 +154,22 @@ def can_supersede(new: EventMemory, old: EventMemory,
     missing effect (or a corrected wording as a new row) is cheap. The
     check uses the reverse index: if any row lists `old.event_id` in its
     `caused_by`, the answer is no.
+
+    If `causal_index` is omitted, rule 2 cannot be evaluated; that
+    degradation is logged so it never happens silently.
     """
     if old.environment != new.environment:
         return False
-    if causal_index is not None and old.event_id:
-        for causes in causal_index.values():
-            if old.event_id in causes:
-                return False
+    if old.event_id:
+        if causal_index is None:
+            logger.warning(
+                "can_supersede_causal_index_missing old_event=%r -- "
+                "rule 2 skipped, caller should pass build_causal_index() output",
+                old.event_id)
+        else:
+            for causes in causal_index.values():
+                if old.event_id in causes:
+                    return False
     return True
 
 
@@ -254,6 +270,18 @@ def _tests() -> None:
                            caused_by=("evt-not-yet-recorded",))
     assert dangling.caused_by == ("evt-not-yet-recorded",)
     assert build_causal_index([dangling])["evt-retry-storm"] == {"evt-not-yet-recorded"}
+    # 8. Missing causal index: rule 2 degrades loudly, not silently.
+    import io
+    buf = io.StringIO()
+    probe = logging.StreamHandler(buf)
+    probe.setLevel(logging.WARNING)
+    anchor_logger = logging.getLogger("synap.event_anchor")
+    anchor_logger.addHandler(probe)
+    try:
+        assert can_supersede(rewrite, deploy), "no index: rule 1 still applies"
+    finally:
+        anchor_logger.removeHandler(probe)
+    assert "causal_index_missing" in buf.getvalue(), "degradation must be logged"
     print("all event-anchor four-dimension tests passed")
 
 
