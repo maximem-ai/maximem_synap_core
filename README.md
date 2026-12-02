@@ -270,7 +270,7 @@ Synap Core keeps a memory true by doing three things as one: it resolves who and
 2. **Typed memories, not chunks.** Extraction sorts what it finds into facts, preferences, episodes, emotions and dated events, and each kind is stored and ranked as that kind.
 3. **One entity, whatever it was called.** Before anything is stored, the entities in a document are resolved with our entity-resolution library, [`synap-er`](https://pypi.org/project/synap-er/), and a match it is unsure about is held for review instead of merged.
 4. **Facts that know when they hold.** Each memory carries the period a state held and, for events, a dated window with its precision, so "last month" is stored as a date range.
-5. **New replaces old.** Each new memory is compared with similar stored ones in the same scope and is either a duplicate (dropped), an enrichment (both kept), unrelated, or a supersession: the old one is retired and retrieval no longer returns it. This runs right after resolution, in the same stage of ingestion.
+5. **New replaces old.** Each new memory is compared with similar stored ones in the same scope and is either a duplicate (dropped), an enrichment (both kept), unrelated, or a supersession: the old one is retired and retrieval no longer returns it. This runs right after resolution, in the same stage of ingestion. An earlier cascade step was removed on purpose: [why we removed the cascading stages](docs/design-decisions/cascading-stages.md).
 
 ---
 
