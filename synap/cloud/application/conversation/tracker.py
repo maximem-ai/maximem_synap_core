@@ -993,14 +993,15 @@ class ConversationTracker:
             storage = manager.storage  # Reuse singleton's storage to avoid connection leak
 
             # Atomically acquire compaction lock (SET NX) — single atomic operation
-            if not await storage.set_compaction_in_progress(conversation_id):
+            lock_token = await storage.set_compaction_in_progress(conversation_id)
+            if not lock_token:
                 logger.debug(f"Compaction lock not acquired for {conversation_id}, skipping")
                 return
 
             # Load messages
             messages = await storage.load_conversation_messages(conversation_id)
             if not messages:
-                await storage.clear_compaction_in_progress(conversation_id)
+                await storage.clear_compaction_in_progress(conversation_id, lock_token)
                 logger.warning(f"No messages found for {conversation_id}, skipping compaction")
                 return
 
@@ -1020,6 +1021,7 @@ class ConversationTracker:
                 user_id=conv_user_id,
                 customer_id=conv_customer_id,
                 client_id=conv_client_id or "",
+                lock_token=lock_token,
             )
 
             logger.info(
@@ -1059,27 +1061,32 @@ class ConversationTracker:
         client_id: str,
         force: bool = False,
         scope_path: Optional[Dict[str, str]] = None,
+        lock_token: Optional[str] = None,
     ) -> None:
         """Run one compaction in the background and release its lock after.
 
-        The caller has already taken the lock and loaded the messages. A
-        failure is written to Redis for the status endpoint, never raised.
+        The caller has already taken the lock and loaded the messages; its
+        token is renewed while the compaction runs and released with it on
+        exit, so a slow run can neither lose the lock nor delete the next
+        run's lock. A failure is written to Redis for the status endpoint,
+        never raised.
         """
         storage = manager.storage
 
         async def _compact_async():
             try:
-                await manager.compact(
-                    conversation_id=conversation_id,
-                    instance_id=instance_id,
-                    messages=messages,
-                    trigger_type=trigger,
-                    force=force,
-                    user_id=user_id,
-                    customer_id=customer_id,
-                    client_id=client_id,
-                    scope_path=scope_path,
-                )
+                async with storage.held_compaction_lock(conversation_id, lock_token):
+                    await manager.compact(
+                        conversation_id=conversation_id,
+                        instance_id=instance_id,
+                        messages=messages,
+                        trigger_type=trigger,
+                        force=force,
+                        user_id=user_id,
+                        customer_id=customer_id,
+                        client_id=client_id,
+                        scope_path=scope_path,
+                    )
                 logger.info(
                     f"Compaction completed for {conversation_id} "
                     f"(trigger: {trigger.value}, {len(messages)} messages)"
@@ -1100,8 +1107,6 @@ class ConversationTracker:
                     }))
                 except Exception:
                     pass  # Best-effort failure tracking
-            finally:
-                await storage.clear_compaction_in_progress(conversation_id)
 
         asyncio.create_task(_compact_async())
 
@@ -1249,13 +1254,14 @@ class ConversationTracker:
                 if message_count <= compacted_count:
                     return False
 
-            if not await storage.set_compaction_in_progress(conversation_id):
+            lock_token = await storage.set_compaction_in_progress(conversation_id)
+            if not lock_token:
                 logger.debug(f"Compaction lock not acquired for {conversation_id}, skipping")
                 return False
 
             messages = await storage.load_conversation_messages(conversation_id)
             if not messages:
-                await storage.clear_compaction_in_progress(conversation_id)
+                await storage.clear_compaction_in_progress(conversation_id, lock_token)
                 return False
 
             self._spawn_compaction(
@@ -1269,6 +1275,7 @@ class ConversationTracker:
                 client_id=row[4] or "",
                 force=True,
                 scope_path=row[5],
+                lock_token=lock_token,
             )
             logger.info(
                 f"Triggered session-end compaction for {conversation_id} "

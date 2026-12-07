@@ -668,18 +668,17 @@ class CompactionManager(ICompactionManager):
             logger.debug(f"Returning cached compacted context for {conversation_id}")
             return cached
 
-        # Atomically acquire compaction lock
-        lock_acquired = await self.storage.set_compaction_in_progress(conversation_id)
-        if not lock_acquired:
-            # Compaction already in progress — return stale data if available
-            if cached:
-                logger.info(f"Compaction in progress for {conversation_id}, returning stale data")
-                return cached
+        # Atomically acquire compaction lock (token-based, renewed while held)
+        async with self.storage.compaction_lock(conversation_id) as lock_token:
+            if not lock_token:
+                # Compaction already in progress — return stale data if available
+                if cached:
+                    logger.info(f"Compaction in progress for {conversation_id}, returning stale data")
+                    return cached
 
-            logger.warning(f"Compaction in progress with no cached data for {conversation_id}")
-            raise CompactionError("Compaction in progress, no cached data available")
+                logger.warning(f"Compaction in progress with no cached data for {conversation_id}")
+                raise CompactionError("Compaction in progress, no cached data available")
 
-        try:
             # Trigger compaction
             result = await self.compact(
                 conversation_id=conversation_id,
@@ -691,8 +690,6 @@ class CompactionManager(ICompactionManager):
                 customer_id=customer_id,
             )
             return result
-        finally:
-            await self.storage.clear_compaction_in_progress(conversation_id)
 
     def should_compact(
         self,

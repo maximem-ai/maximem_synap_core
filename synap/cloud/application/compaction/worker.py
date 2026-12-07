@@ -161,8 +161,11 @@ class CompactionWorker:
                 should_compact, trigger = await self._should_compact_conversation(conv)
 
                 if should_compact:
-                    # Atomically acquire lock (SET NX)
-                    if not await self.storage.set_compaction_in_progress(conv["conversation_id"]):
+                    # Atomically acquire lock (SET NX, token-based)
+                    lock_token = await self.storage.set_compaction_in_progress(
+                        conv["conversation_id"]
+                    )
+                    if not lock_token:
                         logger.debug(
                             f"Compaction lock not acquired for {conv['conversation_id']}, skipping"
                         )
@@ -177,7 +180,9 @@ class CompactionWorker:
                     messages = await self._load_messages(conv["conversation_id"])
 
                     if not messages:
-                        await self.storage.clear_compaction_in_progress(conv["conversation_id"])
+                        await self.storage.clear_compaction_in_progress(
+                            conv["conversation_id"], lock_token
+                        )
                         logger.warning(f"No messages found for {conv['conversation_id']}, skipping")
                         continue
 
@@ -192,6 +197,7 @@ class CompactionWorker:
                             user_id=conv.get("user_id"),
                             customer_id=conv.get("customer_id"),
                             scope_path=conv.get("scope_path"),
+                            lock_token=lock_token,
                         )
                     )
                     self._active_tasks.add(task)
@@ -445,19 +451,21 @@ class CompactionWorker:
         customer_id: Optional[str] = None,
         client_id: Optional[str] = None,
         scope_path: Optional[Dict[str, str]] = None,
+        lock_token: Optional[str] = None,
     ):
         """Execute compaction for a conversation."""
         try:
-            await self.manager.compact(
-                conversation_id=conversation_id,
-                instance_id=instance_id,
-                client_id=client_id or "",
-                messages=messages,
-                trigger_type=trigger,
-                user_id=user_id,
-                customer_id=customer_id,
-                scope_path=scope_path,
-            )
+            async with self.storage.held_compaction_lock(conversation_id, lock_token):
+                await self.manager.compact(
+                    conversation_id=conversation_id,
+                    instance_id=instance_id,
+                    client_id=client_id or "",
+                    messages=messages,
+                    trigger_type=trigger,
+                    user_id=user_id,
+                    customer_id=customer_id,
+                    scope_path=scope_path,
+                )
 
             logger.info(f"Compaction completed successfully for {conversation_id}")
 
@@ -466,8 +474,6 @@ class CompactionWorker:
                 f"Compaction failed for {conversation_id}: {e}",
                 exc_info=True
             )
-        finally:
-            await self.storage.clear_compaction_in_progress(conversation_id)
 
 
 # Worker management

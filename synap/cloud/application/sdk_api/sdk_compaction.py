@@ -240,7 +240,8 @@ async def compact_conversation(
                 detail="Conversation not found or access denied",
             )
 
-        # 2. Check if compaction already in progress
+        # 2. Fast pre-check (the atomic SET NX below is the real gate; this
+        #    only avoids loading messages when the lock is clearly held)
         if await _storage.is_compaction_in_progress(request.conversation_id):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -265,21 +266,28 @@ async def compact_conversation(
         # caller polling the status would otherwise wait on "not_started".
         first = await _storage.get_latest(conversation_id=request.conversation_id) is None
 
-        # Set compaction in progress flag
-        await _storage.set_compaction_in_progress(request.conversation_id)
+        # Atomically acquire the compaction lock; a concurrent request that
+        # passed the pre-check above still cannot double-acquire here.
+        lock_token = await _storage.set_compaction_in_progress(request.conversation_id)
+        if not lock_token:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Compaction already in progress for this conversation",
+            )
 
         # Fire async task
         async def _compact_async():
             try:
-                result = await manager.compact(
-                    conversation_id=request.conversation_id,
-                    instance_id=auth.instance_id,
-                    messages=messages,
-                    trigger_type=CompactionTriggerType.MANUAL_API,
-                    force=request.force or first,
-                    strategy=request.strategy,
-                    target_tokens=request.target_tokens,
-                )
+                async with _storage.held_compaction_lock(request.conversation_id, lock_token):
+                    result = await manager.compact(
+                        conversation_id=request.conversation_id,
+                        instance_id=auth.instance_id,
+                        messages=messages,
+                        trigger_type=CompactionTriggerType.MANUAL_API,
+                        force=request.force or first,
+                        strategy=request.strategy,
+                        target_tokens=request.target_tokens,
+                    )
                 logger.info(
                     f"Compaction completed for {request.conversation_id}: "
                     f"compression_ratio={result.metadata.compression_ratio:.2f}"
@@ -299,9 +307,6 @@ async def compact_conversation(
                     }))
                 except Exception:
                     pass  # Best-effort failure tracking
-            finally:
-                # Clear in-progress flag
-                await _storage.clear_compaction_in_progress(request.conversation_id)
 
         asyncio.create_task(_compact_async())
 

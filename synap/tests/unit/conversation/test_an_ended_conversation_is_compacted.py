@@ -11,6 +11,7 @@ the same user opening a new conversation. Both go through
 """
 
 import asyncio
+from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -49,6 +50,16 @@ def _manager(*, compacted_count=None, lock=True, messages=("m",) * 6):
     storage.set_compaction_in_progress = AsyncMock(return_value=lock)
     storage.clear_compaction_in_progress = AsyncMock()
     storage.load_conversation_messages = AsyncMock(return_value=list(messages))
+
+    @asynccontextmanager
+    async def _held(cid, token=None):
+        """Stand-in for the real held-lock CM: releases via clear on exit."""
+        try:
+            yield
+        finally:
+            await storage.clear_compaction_in_progress(cid, token)
+
+    storage.held_compaction_lock = MagicMock(side_effect=_held)
     manager = MagicMock()
     manager.storage = storage
     manager.compact = AsyncMock()
@@ -96,7 +107,7 @@ class TestCompactOnSessionEnd:
         assert kwargs["user_id"] == "user-1"
         assert kwargs["customer_id"] == "cust-1"
         assert kwargs["client_id"] == "cli-1"
-        manager.storage.clear_compaction_in_progress.assert_awaited_once_with(CONV)
+        manager.storage.clear_compaction_in_progress.assert_awaited_once_with(CONV, True)
 
     @pytest.mark.asyncio
     async def test_new_turns_after_an_earlier_compaction_are_compacted(self, tracker):

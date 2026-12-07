@@ -6,6 +6,7 @@ and error handling without requiring a live Postgres instance.
 
 import json
 import uuid
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -922,6 +923,12 @@ class TestAutoCompactionCarriesTheClientId:
         _Manager.storage.set_compaction_in_progress = AsyncMock(return_value=True)
         _Manager.storage.clear_compaction_in_progress = AsyncMock()
         _Manager.storage.load_conversation_messages = AsyncMock(return_value=[object()])
+
+        @asynccontextmanager
+        async def _held(*a, **k):
+            yield
+
+        _Manager.storage.held_compaction_lock = MagicMock(side_effect=_held)
 
         with patch(
             "synap.cloud.application.compaction.get_compaction_manager",
