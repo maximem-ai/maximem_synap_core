@@ -9784,8 +9784,13 @@ class RetrievalManager:
         # Faults are folded into the degradation level only after this write, so
         # a fetch that read less because the visibility policy was unknown would
         # otherwise be remembered, under this instance's key, for the full TTL.
+        # A failed vector arm reads less the same way: the bundle still carries
+        # the other arms' items, so without this check a partial answer is
+        # served from the cache for the full TTL (issue #19). Informational
+        # faults ("Temporal window filter", "Jev re-rank") do not read less and
+        # stay cacheable.
         if any(
-            f.startswith(("visibility policy", _GRAPH_LIVENESS_FAULT))
+            f.startswith(("visibility policy", _GRAPH_LIVENESS_FAULT, "vector search"))
             for f in (_RETRIEVAL_FAULTS.get() or [])
         ):
             degraded = True
