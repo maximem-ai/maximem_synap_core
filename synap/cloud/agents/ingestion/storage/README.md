@@ -124,8 +124,6 @@ Orchestrates the full persistence flow.
 
 ## Database Schema
 
-See `synap/docs/architecture/05_Ingestion_Storage_Schema.md` for full schema documentation.
-
 **Key Tables:**
 - `memories` - Qualified memories (above threshold)
 - `candidates` - Below threshold (pending review)

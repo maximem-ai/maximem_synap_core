@@ -5,7 +5,7 @@ import pytest
 
 from synap.cloud.memory_config.file_loader import parse_and_validate
 
-CONFIG = Path(__file__).resolve().parents[4] / "docs" / "oss" / "core_repo" / "config"
+CONFIG = Path(__file__).resolve().parents[4] / "config"
 
 pytestmark = pytest.mark.skipif(not CONFIG.is_dir(), reason="the Core repo's config folder is not in this tree")
 

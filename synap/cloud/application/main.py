@@ -892,10 +892,8 @@ async def lifespan(app: FastAPI):
 
             # Construct the AnticipationRuntime — pool-of-workers + Redis-backed
             # state. Replaces the per-conversation AnticipationAgent + AgentSessionManager
-            # that existed before. See
-            # synap/docs/architecture/anticipation_runtime_migration_plan_2026_06_02.md
-            # for the design and rollout history. The ANTICIPATION_RUNTIME_MODE
-            # flag is gone; this is the only anticipation path now.
+            # that existed before. The ANTICIPATION_RUNTIME_MODE flag is gone;
+            # this is the only anticipation path now.
             try:
                 from synap.cloud.agents.anticipation_runtime import (
                     AnticipationRuntime,

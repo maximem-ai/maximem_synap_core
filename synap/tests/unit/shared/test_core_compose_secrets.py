@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-COMPOSE = Path(__file__).resolve().parents[4] / "docs" / "oss" / "core_repo" / "deploy" / "docker-compose.yml"
+COMPOSE = Path(__file__).resolve().parents[4] / "deploy" / "docker-compose.yml"
 
 pytestmark = pytest.mark.skipif(not COMPOSE.is_file(), reason="the Core repo's compose file is not in this tree")
 
@@ -29,7 +29,8 @@ def test_everything_that_reads_the_file_as_the_server_image_runs_as_the_same_use
 
 def test_the_server_image_is_built_not_pulled_while_none_is_published(services):
     for name in ("schema", "first-start", "synap"):
-        assert services[name]["pull_policy"] == "build"
+        # The default is "build"; SYNAP_PULL_POLICY lets an operator pull a published image.
+        assert services[name]["pull_policy"] == "${SYNAP_PULL_POLICY:-build}"
 
 
 def test_models_load_from_the_volume_with_no_network_and_nothing_is_reported():

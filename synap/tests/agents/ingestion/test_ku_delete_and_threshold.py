@@ -22,7 +22,7 @@ class TestSimilarityThreshold:
     def test_the_floor_admits_the_rachel_pair_that_0_82_hid(self, monkeypatch):
         """The measured case, pinned as a number rather than a comment.
 
-        Every live Chicago row in lme3_830ce83f scores between 0.595 and 0.762
+        Every Chicago row in the Rachel scope scores between 0.595 and 0.762
         against the gold suburbs row, and all four are ranks 1-4 of 20, so the
         top-5 budget already held them. The floor was the only thing hiding
         them. If someone raises this default again, this test says what breaks.

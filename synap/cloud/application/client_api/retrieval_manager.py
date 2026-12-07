@@ -3196,10 +3196,8 @@ def _revealable_items(bundle) -> list:
 # code change — and makes the number searchable when someone asks why recall
 # looks thin.
 #
-# TODO(similarity-calibrator): one number for every client and every embedding
-# model. To be supplied per client by SimilarityCalibrator
-# (synap/cloud/application/consolidation/similarity_calibrator.py). Decisions and
-# build list: synap/docs/architecture/similarity_threshold_calibrator.md
+# One number for every client and every embedding model; a per-client value is
+# not built.
 _DEFAULT_MIN_SIMILARITY = 0.30
 
 

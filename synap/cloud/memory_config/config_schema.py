@@ -100,7 +100,7 @@ class ExtractionFilters(BaseModel):
     # constant (knowledge_update.py SIMILARITY_THRESHOLD), so a config saying
     # 0.85 ran at that constant. A cosine cutoff depends on the embedding
     # model, which a client document says nothing about, so it is ours to
-    # derive. See synap/docs/architecture/similarity_threshold_calibrator.md.
+    # derive.
     # No range check, so an ignored value can never be what rejects a config;
     # excluded from dumps, so a re-saved config stops carrying it.
     similarity_threshold: Optional[float] = Field(None, exclude=True)

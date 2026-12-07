@@ -232,10 +232,10 @@ def _build_dedup_scope_filter(scope: Scope) -> Optional[Dict[str, Any]]:
 # It was 0.82 until 2026-10-03, on the theory that two rows below 82% similarity
 # cannot be the same fact. That theory is false, and the measurement is specific.
 #
-# M3, over the 278 within-document pairs a real model called one fact on 40 lme3
-# documents: 31.7% sit BELOW 0.82. Median 0.880, minimum 0.470.
+# Measured over 278 within-document pairs that a real model called one fact, on
+# 40 LongMemEval documents: 31.7% sit BELOW 0.82. Median 0.880, minimum 0.470.
 #
-# The case that forced it, scope lme3_830ce83f, "where did Rachel move":
+# The case that forced it, "where did Rachel move":
 #
 #   gold, document _2 : The user has a friend named Rachel who moved back to the
 #                       suburbs.
@@ -254,7 +254,7 @@ def _build_dedup_scope_filter(scope: Scope) -> Optional[Dict[str, Any]]:
 #
 # 0.55 is where all four become visible. 0.60 reaches three of them.
 #
-# The cost, measured rather than guessed, over 354 live rows in six lme3 scopes:
+# The cost, measured rather than guessed, over 354 stored rows in six scopes:
 # 0.82 gives 389 classifier calls, 0.55 gives 1501, so 3.86x the CALLS. The
 # dollar figure rises by much less, because a KU classify prompt is 96% fixed
 # text and prompt caching on it was measured at 92.4%; what grows is the two
@@ -262,11 +262,8 @@ def _build_dedup_scope_filter(scope: Scope) -> Optional[Dict[str, Any]]:
 # at 5 per new memory, so nothing here is unbounded.
 #
 # This changes merge behaviour for every client, deliberately and without a flag.
-#
-# TODO(similarity-calibrator): one number for every client and every embedding
-# model. To be supplied per client by SimilarityCalibrator
-# (synap/cloud/application/consolidation/similarity_calibrator.py). Decisions and
-# build list: synap/docs/architecture/similarity_threshold_calibrator.md
+# It is one number for every client and every embedding model;
+# SYNAP_KU_SIMILARITY_THRESHOLD overrides it.
 SIMILARITY_THRESHOLD = 0.55
 
 
