@@ -147,6 +147,23 @@ def _effective_scope_level(scope: "Scope", override: Optional[str] = None) -> st
     return override or getattr(scope, "scope_level", None) or "user"
 
 
+def _chunk_scope_key(scope: "Scope") -> str:
+    """Identity prefix for deterministic chunk vector ids.
+
+    Chunks live in one collection per customer, and their ids are derived from
+    caller-supplied document ids, so two users of the same customer who both
+    ingest a document called "notes" would otherwise overwrite each other's
+    chunks. Prefixing the writer's user id keeps their chunks apart. A
+    customer-level write (the sentinel user) is shared material by definition
+    and keeps the unscoped key, so re-ingesting shared documents still
+    overwrites in place instead of piling up copies.
+    """
+    level = _effective_scope_level(scope)
+    if level == "user" and scope.user_id:
+        return str(scope.user_id)
+    return ""
+
+
 def _scope_metadata(scope: "Scope", scope_level: Optional[str] = None) -> Dict[str, Any]:
     """Build the scope-related metadata keys for a ChromaDB document.
 
@@ -887,8 +904,16 @@ class AsyncVectorWrapper:
             # Deterministic ID: same source doc + chunk index always produces same ID.
             # Include sub_chunk_id if present (Stage 0 sub-chunks) to prevent
             # different sub-chunks of the same document from overwriting each other.
+            # The key is scoped to the identity of the writer: the chunks
+            # collection is shared per customer, so two users who ingest the
+            # same caller-supplied document_id must not overwrite each other's
+            # chunks. Customer-level (shared) writes keep the unscoped key so
+            # re-ingesting shared material still overwrites in place.
             sub_chunk_id = meta.get("sub_chunk_id", "")
             det_key = f"{source_doc_id}|{sub_chunk_id}|{chunk_index}" if sub_chunk_id else f"{source_doc_id}|{chunk_index}"
+            scope_key = _chunk_scope_key(scope)
+            if scope_key:
+                det_key = f"{scope_key}|{det_key}"
             det_id = hashlib.blake2b(det_key.encode(), digest_size=16).hexdigest()
 
             metadata = {
