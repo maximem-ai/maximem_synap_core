@@ -653,6 +653,7 @@ class Stage4Organizer:
         # The cascade phase from v1 was removed: top-15 NEW-embedding sweeps
         # over-deleted by 5-14x with no equivalent in any comparable system.
         skipped_new_memory_ids: set[str] = set()
+        pending_supersessions: list = []
         if (
             self._knowledge_update_detector is not None
             and memories_to_persist
@@ -677,12 +678,17 @@ class Stage4Organizer:
                         # candidate screen reads it as context and nothing else does.
                         document_content=content,
                     )
-                    superseded_count = await self._storage.execute_supersessions(
-                        actions=ku_result.supersessions,
-                        scope=scope,
-                        http_correlation_id=http_correlation_id,
-                        ingestion_id=ingestion_id,
-                    )
+                    # Retirement of the old memories is DEFERRED until this
+                    # document's own vectors are on disk (executed after the
+                    # persist gather below): retiring the old fact before the
+                    # replacement exists turns a vector-upsert outage into
+                    # permanent data loss — the old fact is gone from
+                    # retrieval and the new one has no vector. On a vector
+                    # failure the old memories keep serving and the next
+                    # successful ingest of the same content re-detects and
+                    # retires them then.
+                    pending_supersessions = ku_result.supersessions
+                    superseded_count = 0
                     skipped_count = await self._storage.execute_skips(
                         actions=ku_result.skips,
                         scope=scope,
@@ -1048,6 +1054,40 @@ class Stage4Organizer:
         else:
             graph_entity_ids = graph_result.entity_ids
             graph_relationship_ids = graph_result.relationship_ids
+
+        # Deferred KU retirement (queued in the detection block above): only
+        # retire the old memories once this document's own vectors persisted.
+        # On a vector failure the old facts keep serving — the replacement
+        # never landed, so retiring them now would lose the fact outright.
+        # The next successful ingest of the same content re-detects the
+        # supersession and retires them then. Runs before
+        # _release_graph_after_write so the graph releases the retirement
+        # queues are applied by the same call.
+        if pending_supersessions:
+            if isinstance(vector_result, Exception):
+                logger.error(
+                    "Knowledge-update: vector persistence failed; keeping %d old "
+                    "memory(ies) serving instead of retiring them",
+                    len(pending_supersessions),
+                )
+                failures.append(
+                    f"knowledge_update: supersession deferred, vector persistence "
+                    f"failed ({len(pending_supersessions)} old memory(ies) kept)"
+                )
+            else:
+                try:
+                    superseded_count = await self._storage.execute_supersessions(
+                        actions=pending_supersessions,
+                        scope=scope,
+                        http_correlation_id=http_correlation_id,
+                        ingestion_id=ingestion_id,
+                    )
+                except Exception as e:  # noqa: BLE001 — never fail a persist
+                    logger.error(
+                        "Knowledge-update: deferred supersession failed (non-fatal): %s",
+                        e, exc_info=True,
+                    )
+                    failures.append(f"knowledge_update supersession: {e}")
 
         # Graph lifecycle: KU retired memories above, before this document's
         # graph write existed. Now that it does, release their graph support.
