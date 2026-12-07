@@ -45,6 +45,16 @@ class BaseIngestionWorker(ABC):
     QUEUE_STAGE23 = "synap:ingestion:stage23"
     QUEUE_STAGE4 = "synap:ingestion:stage4"
 
+    # Reliable-queue plumbing. A claimed item is MOVED onto this worker's
+    # processing list (BLMOVE, atomic — the item is either still on the input
+    # queue or on the processing list, never in between) and acked by removing
+    # it after the result has been enqueued to the next stage. A crash between
+    # the two leaves the item on the processing list; the next start of the
+    # same worker_id (stable, index-based — see startup.py) re-queues it. This
+    # is what a bare BRPOP could never do: an item popped but not processed
+    # was simply gone, and its status row stayed `processing` forever.
+    PROCESSING_KEY_PREFIX = "synap:ingestion:processing"
+
     # Retry config.
     #
     # Read the arithmetic before changing any of it: with MAX_RETRIES = 3 the delays
@@ -93,7 +103,17 @@ class BaseIngestionWorker(ABC):
         self._recent_outcomes: deque = deque(maxlen=self.CIRCUIT_WINDOW_SIZE)
         self._circuit_open_until: Optional[datetime] = None
 
+        # Raw payload of the item currently claimed (see _dequeue). The worker
+        # loop is serial, so one in-flight raw payload at a time is enough to
+        # ack with the exact bytes the claim moved onto the processing list.
+        self._inflight_raw: Optional[str] = None
+
         self._running = False
+
+    @property
+    def processing_queue(self) -> str:
+        """Per-worker list holding this worker's claimed-but-unacked items."""
+        return f"{self.PROCESSING_KEY_PREFIX}:{self._worker_id}"
 
     @property
     def tracing_span_name(self) -> str:
@@ -132,6 +152,9 @@ class BaseIngestionWorker(ABC):
         self._running = True
         logger.info(f"Worker {self._worker_id} starting for stage {self.stage.value}")
 
+        # Re-queue whatever a previous run of this worker_id left unacked.
+        await self._recover_inflight()
+
         while self._running:
             try:
                 # Check circuit breaker
@@ -139,16 +162,42 @@ class BaseIngestionWorker(ABC):
                     await asyncio.sleep(1)
                     continue
 
-                # Poll queue
+                # Claim: atomically moves the item onto the processing list
                 item = await self._dequeue()
                 if not item:
+                    # Production BLMOVE only returns empty after the full
+                    # blocking timeout, so this yield costs nothing there —
+                    # but a resolver that returns immediately (fakeredis does)
+                    # would otherwise spin the loop without ever yielding.
+                    await asyncio.sleep(0)
                     continue
 
-                # Process with retry
-                result = await self._process_with_retry(item)
+                try:
+                    # Process with retry
+                    result = await self._process_with_retry(item)
 
-                if result and self.output_queue:
-                    await self._enqueue_next(result)
+                    if result and self.output_queue:
+                        await self._enqueue_next(result)
+
+                    # Ack only after the result is safely on the next queue
+                    # (or the item reached its terminal state): a crash before
+                    # this point leaves the item on the processing list for
+                    # the next start to re-queue.
+                    await self._ack_inflight()
+
+                except asyncio.CancelledError:
+                    # Shutdown mid-flight: leave the item on the processing
+                    # list — the next start's recovery re-queues it. Do not
+                    # mark FAILED or touch the DLQ: the work is not lost, and
+                    # the re-driven item resolves its own status.
+                    raise
+                except Exception as e:
+                    # Unexpected failure outside the retry envelope (e.g. the
+                    # next-stage enqueue). Best-effort re-queue so the item is
+                    # not stranded on the processing list until a restart.
+                    logger.error(f"Worker error: {e}", exc_info=True)
+                    await self._requeue_inflight()
+                    await asyncio.sleep(1)
 
             except asyncio.CancelledError:
                 break
@@ -162,31 +211,98 @@ class BaseIngestionWorker(ABC):
         """Stop the worker gracefully."""
         self._running = False
 
+    async def _recover_inflight(self):
+        """Re-queue items a previous run of this worker_id left unacked.
+
+        The processing list is per-worker and worker ids are index-based and
+        stable across restarts, so this never touches another worker's
+        in-flight item. Status rows of recovered items still read `processing`
+        until the re-driven item reaches a terminal state — the item is not
+        lost, and the next status update resolves the row.
+        """
+        recovered = 0
+        try:
+            while True:
+                raw = await self._redis.rpop(self.processing_queue)
+                if raw is None:
+                    break
+                await self._redis.lpush(self.input_queue, raw)
+                recovered += 1
+        except Exception as e:
+            logger.warning(
+                "ingestion_worker_recovery_failed worker_id=%s stage=%s error=%s",
+                self._worker_id, self.stage.value, e,
+            )
+            return
+        if recovered:
+            logger.warning(
+                "ingestion_worker_recovered_inflight worker_id=%s stage=%s count=%d processing_queue=%s",
+                self._worker_id, self.stage.value, recovered, self.processing_queue,
+            )
+
+    async def _ack_inflight(self):
+        """Remove the claimed item from the processing list (commit point)."""
+        raw = self._inflight_raw
+        if raw is None:
+            return
+        self._inflight_raw = None
+        await self._redis.lrem(self.processing_queue, 1, raw)
+
+    async def _requeue_inflight(self):
+        """Best-effort: put the claimed item back on the input queue.
+
+        Re-queue BEFORE removing from the processing list — the reverse order
+        could lose the item if the process dies in between. The worst case of
+        this order is a duplicate (item on both lists), which the next
+        recovery re-drives; ingestion is at-least-once by design.
+        """
+        raw = self._inflight_raw
+        if raw is None:
+            return
+        self._inflight_raw = None
+        try:
+            await self._redis.lpush(self.input_queue, raw)
+            await self._redis.lrem(self.processing_queue, 1, raw)
+        except Exception as e:
+            # Redis unreachable: the item stays on the processing list and the
+            # next start's recovery picks it up.
+            logger.warning(
+                "ingestion_worker_requeue_failed worker_id=%s stage=%s error=%s",
+                self._worker_id, self.stage.value, e,
+            )
+
     async def _dequeue(self, timeout: int = 5) -> Optional[Dict[str, Any]]:
-        """Dequeue item from input queue."""
+        """Claim the next item by atomically moving it to the processing list."""
         import json
         import redis.exceptions
 
         try:
-            result = await self._redis.brpop(self.input_queue, timeout=timeout)
+            payload = await self._redis.blmove(
+                self.input_queue,
+                self.processing_queue,
+                timeout=timeout,
+                src="RIGHT",
+                dest="LEFT",
+            )
         except redis.exceptions.TimeoutError:
             # A blocking-pop timeout means "no item available" — the same as an
             # empty return. redis-py 8.0.0 raises here instead of returning None
             # when the queue stays idle for the full blocking timeout, so treat
             # it as empty rather than letting run() log it as a worker error.
             return None
-        if result:
-            _, payload = result
-            item = json.loads(payload)
-            logger.info(
-                "ingestion_worker_dequeued worker_id=%s stage=%s ingestion_id=%s input_queue=%s",
-                self._worker_id,
-                self.stage.value,
-                item.get("ingestion_id"),
-                self.input_queue,
-            )
-            return item
-        return None
+        if payload is None:
+            return None
+        self._inflight_raw = payload
+        item = json.loads(payload)
+        logger.info(
+            "ingestion_worker_dequeued worker_id=%s stage=%s ingestion_id=%s input_queue=%s processing_queue=%s",
+            self._worker_id,
+            self.stage.value,
+            item.get("ingestion_id"),
+            self.input_queue,
+            self.processing_queue,
+        )
+        return item
 
     async def _enqueue_next(self, payload: Dict[str, Any]):
         """Enqueue result to next stage's queue."""
