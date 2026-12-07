@@ -87,20 +87,72 @@ class TestRateLimiter:
 
     @pytest.mark.asyncio
     async def test_check_batch_allows_within_limit(self, rate_limiter):
-        """Test batch check allows when within limit."""
+        """Test batch check allows when within both limits."""
         client_id = uuid4()
-        
-        result = await rate_limiter.check_batch(client_id, count=50)
+
+        result = await rate_limiter.check_batch(client_id, count=5)
         assert result.allowed
-        assert result.remaining_day == 50
+        assert result.remaining_minute == 5
+        assert result.remaining_day == 95
 
     @pytest.mark.asyncio
     async def test_check_batch_blocks_exceeding_limit(self, rate_limiter):
         """Test batch check blocks when exceeding limit."""
         client_id = uuid4()
-        
+
         result = await rate_limiter.check_batch(client_id, count=150)
         assert not result.allowed
+        assert result.retry_after is not None
+
+    @pytest.mark.asyncio
+    async def test_check_batch_consumes_minute_and_day_counters(self, rate_limiter, redis):
+        """Test an allowed batch spends its budget on both counters.
+
+        The batch route skips the per-document check, so this is the only
+        place the batch's documents are counted; before the fix a client
+        could send its whole day as one batch and never be paced (issue #24).
+        """
+        client_id = uuid4()
+
+        result = await rate_limiter.check_batch(client_id, count=3)
+        assert result.allowed
+
+        minute_key = f"ratelimit:{client_id}:minute:{datetime.utcnow().strftime('%Y%m%d%H%M')}"
+        day_key = f"ratelimit:{client_id}:day:{datetime.utcnow().strftime('%Y%m%d')}"
+        assert int(await redis.get(minute_key)) == 3
+        assert int(await redis.get(day_key)) == 3
+
+        # The spent budget is enforced on the next batch: 3 + 9 > 10 per minute.
+        result = await rate_limiter.check_batch(client_id, count=9)
+        assert not result.allowed
+        assert result.remaining_minute == 7
+        assert result.retry_after is not None
+
+    @pytest.mark.asyncio
+    async def test_check_batch_blocks_at_minute_limit(self, rate_limiter, redis):
+        """Test a batch is paced by the per-minute burst limit."""
+        client_id = uuid4()
+
+        minute_key = f"ratelimit:{client_id}:minute:{datetime.utcnow().strftime('%Y%m%d%H%M')}"
+        await redis.set(minute_key, "8")
+
+        result = await rate_limiter.check_batch(client_id, count=3)
+        assert not result.allowed
+        assert result.remaining_minute == 2
+        assert result.retry_after is not None
+        assert result.retry_after <= 60
+
+    @pytest.mark.asyncio
+    async def test_check_batch_blocks_at_day_limit(self, rate_limiter, redis):
+        """Test a batch is paced by the daily quota."""
+        client_id = uuid4()
+
+        day_key = f"ratelimit:{client_id}:day:{datetime.utcnow().strftime('%Y%m%d')}"
+        await redis.set(day_key, "98")
+
+        result = await rate_limiter.check_batch(client_id, count=3)
+        assert not result.allowed
+        assert result.remaining_day == 2
         assert result.retry_after is not None
 
     @pytest.mark.asyncio

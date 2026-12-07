@@ -109,31 +109,57 @@ class RateLimiter:
         client_id: UUID,
         count: int,
     ) -> RateLimitResult:
-        """Check if batch is allowed.
-        
-        Simplified batch check - only checks daily quota.
-        
+        """Check if batch is allowed and spend the batch's budget.
+
+        The batch route skips the per-document check (skip_per_minute_check=True),
+        so this is the only place a batch's requests touch the counters. Both the
+        per-minute burst limit and the daily quota must be checked and consumed
+        here, or a client could send its whole day as one batch and never be
+        paced (issue #24).
+
         Args:
             client_id: Client UUID
             count: Number of documents in batch
-            
+
         Returns:
             RateLimitResult
         """
+        minute_key = f"ratelimit:{client_id}:minute:{self._current_minute()}"
         day_key = f"ratelimit:{client_id}:day:{self._current_day()}"
+
+        minute_count = int(await self._redis.get(minute_key) or 0)
         day_count = int(await self._redis.get(day_key) or 0)
 
+        # Check minute limit
+        if minute_count + count > self._per_minute:
+            return RateLimitResult(
+                allowed=False,
+                remaining_minute=self._per_minute - minute_count,
+                remaining_day=self._per_day - day_count,
+                retry_after=60 - datetime.now(timezone.utc).second,
+            )
+
+        # Check day limit
         if day_count + count > self._per_day:
             return RateLimitResult(
                 allowed=False,
-                remaining_minute=self._per_minute,
+                remaining_minute=self._per_minute - minute_count,
                 remaining_day=self._per_day - day_count,
                 retry_after=self._seconds_until_midnight(),
             )
 
+        # Consume the batch's budget: the per-document check never runs for
+        # these documents, so no other code path increments for them.
+        pipe = self._redis.pipeline()
+        pipe.incr(minute_key, count)
+        pipe.expire(minute_key, 60)
+        pipe.incr(day_key, count)
+        pipe.expire(day_key, 86400)
+        await pipe.execute()
+
         return RateLimitResult(
             allowed=True,
-            remaining_minute=self._per_minute,
+            remaining_minute=self._per_minute - minute_count - count,
             remaining_day=self._per_day - day_count - count,
         )
 

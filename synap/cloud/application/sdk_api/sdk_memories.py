@@ -1050,7 +1050,11 @@ async def batch_create_memories(
     if not batch_rate.allowed:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail=f"Daily quota exceeded. Remaining: {batch_rate.remaining_day}, requested: {len(request.documents)}",
+            detail=(
+                f"Rate limit exceeded. Remaining per minute: {batch_rate.remaining_minute}, "
+                f"remaining daily quota: {batch_rate.remaining_day}, "
+                f"requested: {len(request.documents)}"
+            ),
             headers={"Retry-After": str(batch_rate.retry_after)},
         )
 
