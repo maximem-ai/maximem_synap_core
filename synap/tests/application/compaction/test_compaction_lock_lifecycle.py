@@ -1,21 +1,27 @@
 """Lock lifecycle follow-ups to the token-based compaction lock (PR #84).
 
-Three gaps the token lock still had:
+The gaps the token lock still had:
 
 - Renewal conflated "lost token" with "transient Redis error", so a brief
   outage silently stopped renewal while compaction kept running without a
-  confirmed lock. Transient errors are now retried until the TTL budget is
-  spent, and protected work is aborted when ownership cannot be confirmed.
+  confirmed lock. Transient errors are now retried until the lock's real
+  expiry (measured from the last confirmed refresh), each Redis attempt is
+  bounded, and protected work is aborted when ownership cannot be confirmed.
 - The idle-sweep worker acquired the lock before the concurrency-slot wait,
   so a wait longer than the lock TTL outlived the lock and two compactions
-  could run concurrently. The token is now taken after the slot is granted
-  and re-verified before the protected work starts.
+  could run concurrently. The token is now taken after the slot is granted,
+  and the sweep tracks pending ids so two sweeps cannot queue two tasks for
+  the same conversation.
+- A run aborted for a lost lock wrote no failure marker, so status reporting
+  never saw the abort. The abort now records ``compaction_failed``.
 - The transcript-push task returned early on empty messages while holding
   the lock, leaving it stuck until TTL. The load now runs inside the lock
   so every exit releases the owning token.
 """
 
 import asyncio
+import json
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -87,6 +93,35 @@ async def test_lost_lock_aborts_protected_work(storage):
 
 
 @pytest.mark.asyncio
+async def test_lost_lock_abort_writes_a_failure_marker(storage):
+    """The abort for a lost lock records compaction_failed for status reporting."""
+    # A UUID conversation id, as the sweep sees in Postgres rows: the marker
+    # key then matches what get_compaction_status() reads back.
+    conv_id = "6f9619ff-8b86-d011-b42d-00c04fc964ff"
+
+    async def holder():
+        async with storage.compaction_lock(conv_id, ttl_seconds=1) as token:
+            assert token
+            await asyncio.sleep(5)  # protected work
+
+    task = asyncio.create_task(holder())
+    await asyncio.sleep(0.2)
+    await storage.clear_compaction_in_progress(conv_id)
+
+    try:
+        await asyncio.wait_for(asyncio.shield(task), timeout=4)
+    except (asyncio.CancelledError, asyncio.TimeoutError):
+        pass
+
+    fake = await storage._get_redis()
+    raw = await fake.get(f"compaction_failed:{conv_id}")
+    assert raw is not None
+    failure = json.loads(raw)
+    assert "lock" in failure["error_message"].lower()
+    assert failure["failed_at"]
+
+
+@pytest.mark.asyncio
 async def test_transient_refresh_error_is_retried_within_ttl(storage, monkeypatch):
     """A transient Redis error retries instead of silently dropping renewal."""
     strict = storage._refresh_compaction_lock_strict
@@ -144,7 +179,42 @@ async def test_refresh_errors_past_the_ttl_abort_protected_work(
     assert completed is False
 
 
-# --- worker: acquire after the slot, re-verify before the work ---------------
+@pytest.mark.asyncio
+async def test_retry_refresh_does_not_restart_the_budget_per_failure(
+    storage, monkeypatch
+):
+    """The retry budget runs from the last good refresh, not the first failure."""
+    async def always_fail(*args, **kwargs):
+        raise ConnectionError("redis down")
+
+    monkeypatch.setattr(storage, "_refresh_compaction_lock_strict", always_fail)
+
+    # A deadline already in the past: the lock has expired, so no attempt
+    # may be made and no time may be spent sleeping between retries.
+    start = time.monotonic()
+    assert await storage._retry_refresh_within_ttl(
+        "conv-1", "tok", ttl_seconds=1, deadline=start - 0.01
+    ) is False
+    assert time.monotonic() - start < 0.5
+
+
+@pytest.mark.asyncio
+async def test_retry_refresh_bounds_each_redis_call(storage, monkeypatch):
+    """A hung Redis call cannot run past the lock's real expiry."""
+    async def hung(*args, **kwargs):
+        await asyncio.sleep(30)
+
+    monkeypatch.setattr(storage, "_refresh_compaction_lock_strict", hung)
+
+    start = time.monotonic()
+    assert await storage._retry_refresh_within_ttl(
+        "conv-1", "tok", ttl_seconds=1, deadline=start + 0.3
+    ) is False
+    # The hung call was cut off at the deadline, not at its own 30s pace.
+    assert time.monotonic() - start < 5
+
+
+# --- worker: acquire after the slot, one queued task per conversation -------
 
 
 @pytest.mark.asyncio
@@ -178,24 +248,74 @@ async def test_no_lock_held_while_waiting_for_the_slot(storage, mock_manager):
 
 
 @pytest.mark.asyncio
-async def test_compaction_aborts_when_lock_cannot_be_reverified(
+async def test_two_sweeps_queue_only_one_task_per_conversation(
     storage, mock_manager, monkeypatch
 ):
-    """Ownership is re-confirmed after the slot wait; otherwise nothing runs."""
+    """A second sweep cannot queue a second task while the first is queued."""
     worker = _make_worker(storage, mock_manager)
+    conv = {
+        "conversation_id": "conv-1",
+        "instance_id": "inst",
+        "last_message_at": None,
+    }
+    messages = [{"role": "user", "content": "hi"}]
     monkeypatch.setattr(
-        storage, "refresh_compaction_lock", AsyncMock(return_value=False)
+        worker,
+        "_should_compact_conversation",
+        AsyncMock(return_value=(True, CompactionTriggerType.IDLE_PERIOD)),
+    )
+    monkeypatch.setattr(worker, "_load_messages", AsyncMock(return_value=messages))
+
+    compact_running = asyncio.Event()
+    release_compact = asyncio.Event()
+
+    async def blocking_compact(*args, **kwargs):
+        compact_running.set()
+        await release_compact.wait()
+
+    mock_manager.compact = AsyncMock(side_effect=blocking_compact)
+
+    # Two sweeps (regular and backlog) see the same conversation at once.
+    first, second = await asyncio.gather(
+        worker._check_and_compact([conv]),
+        worker._check_and_compact([conv]),
     )
 
-    await worker._compact_conversation(
-        conversation_id="conv-1",
-        instance_id="inst",
-        messages=[{"role": "user", "content": "hi"}],
-        trigger=CompactionTriggerType.IDLE_PERIOD,
-    )
+    await asyncio.wait_for(compact_running.wait(), timeout=5)
+    assert mock_manager.compact.await_count == 1
+    assert len(first) + len(second) == 1
 
+    release_compact.set()
+    await asyncio.gather(*first, *second)
+    await asyncio.sleep(0.05)
+
+    # The claim is released with the task, so the next sweep can queue again.
+    assert worker._pending_compactions == set()
+    assert mock_manager.compact.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_pending_claim_released_when_no_messages_found(
+    storage, mock_manager, monkeypatch
+):
+    """The empty-messages path must not leave the conversation claimed."""
+    worker = _make_worker(storage, mock_manager)
+    conv = {
+        "conversation_id": "conv-1",
+        "instance_id": "inst",
+        "last_message_at": None,
+    }
+    monkeypatch.setattr(
+        worker,
+        "_should_compact_conversation",
+        AsyncMock(return_value=(True, CompactionTriggerType.IDLE_PERIOD)),
+    )
+    monkeypatch.setattr(worker, "_load_messages", AsyncMock(return_value=[]))
+
+    await worker._check_and_compact([conv])
+
+    assert worker._pending_compactions == set()
     mock_manager.compact.assert_not_awaited()
-    assert await storage.is_compaction_in_progress("conv-1") is False
 
 
 # --- transcript push: every exit releases the owning token -------------------

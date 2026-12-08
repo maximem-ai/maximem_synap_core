@@ -311,6 +311,10 @@ class CompactionStorage:
         """
         conversation_id = coerce_conversation_id(conversation_id)
         interval = max(ttl_seconds / 3, 1)
+        # The monotonic time of the last confirmed refresh — the moment the
+        # TTL clock actually restarted. The retry budget below is measured
+        # from here, not from the first failure.
+        last_confirmed = time.monotonic()
         while True:
             await asyncio.sleep(interval)
             try:
@@ -325,8 +329,12 @@ class CompactionStorage:
                     f"transient Redis error ({e}); retrying before the TTL expires"
                 )
                 if await self._retry_refresh_within_ttl(
-                    conversation_id, token, ttl_seconds
+                    conversation_id,
+                    token,
+                    ttl_seconds,
+                    deadline=last_confirmed + ttl_seconds,
                 ):
+                    last_confirmed = time.monotonic()
                     continue
                 renewed = False
             if not renewed:
@@ -335,28 +343,40 @@ class CompactionStorage:
                     "confirmed as ours (expired and taken over, released, or "
                     "unconfirmed after transient errors); aborting protected work"
                 )
-                self._abort_protected_work(conversation_id, protected_task)
+                await self._abort_protected_work(conversation_id, protected_task)
                 return
+            last_confirmed = time.monotonic()
 
     async def _retry_refresh_within_ttl(
-        self, conversation_id: str, token: str, ttl_seconds: int
+        self, conversation_id: str, token: str, ttl_seconds: int, deadline: float
     ) -> bool:
-        """Retry a failed refresh on a short backoff until the TTL budget is spent.
+        """Retry a failed refresh on a short backoff until the lock could expire.
+
+        ``deadline`` is the monotonic time the lock actually expires — the
+        last confirmed refresh plus the TTL — not "now plus the TTL": the
+        retries must never outlive the lock they are trying to save. Each
+        Redis attempt is bounded by the same deadline, so a hung call cannot
+        consume the remaining budget silently.
 
         Returns True when ownership was re-confirmed (the lock refreshed),
         False when the TTL would expire without a confirmation — the lock
         cannot outlive the TTL without a renewal anyway, so past that point
         ownership is unknowable and the holder must abort.
         """
-        deadline = time.monotonic() + ttl_seconds
         while True:
-            await asyncio.sleep(self.LOCK_RETRY_BACKOFF_SECONDS)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            await asyncio.sleep(min(self.LOCK_RETRY_BACKOFF_SECONDS, remaining))
             try:
                 # A strict refresh that returns False is definitive: Redis
                 # answered and the token is not ours. Only another error is
                 # worth retrying.
-                return await self._refresh_compaction_lock_strict(
-                    conversation_id, token, ttl_seconds
+                return await asyncio.wait_for(
+                    self._refresh_compaction_lock_strict(
+                        conversation_id, token, ttl_seconds
+                    ),
+                    timeout=deadline - time.monotonic(),
                 )
             except asyncio.CancelledError:
                 raise
@@ -364,7 +384,7 @@ class CompactionStorage:
                 if time.monotonic() >= deadline:
                     return False
 
-    def _abort_protected_work(
+    async def _abort_protected_work(
         self, conversation_id: str, protected_task: Optional["asyncio.Task"]
     ) -> None:
         """Cancel the compaction that ran under a lock we can no longer confirm."""
@@ -375,7 +395,33 @@ class CompactionStorage:
             "longer confirmed as ours, so continuing could run concurrently "
             "with another compaction"
         )
+        await self._mark_lock_lost_failure(conversation_id)
         protected_task.cancel()
+
+    async def _mark_lock_lost_failure(self, conversation_id: str) -> None:
+        """Best-effort failure marker for a run aborted on a lost lock.
+
+        Without it a cancelled run is invisible to status reporting: the
+        conversation reads as "in progress" until the lock TTL passes and
+        then as if nothing happened. The same ``compaction_failed`` key the
+        API paths write is used, so ``get_compaction_status()`` reports the
+        abort as a failed compaction.
+        """
+        try:
+            r = await self._get_redis()
+            await r.setex(
+                f"compaction_failed:{coerce_conversation_id(conversation_id)}",
+                3600,
+                json.dumps({
+                    "error_message": (
+                        "Compaction aborted: its lock could no longer be "
+                        "confirmed as ours"
+                    ),
+                    "failed_at": datetime.now(timezone.utc).isoformat(),
+                }),
+            )
+        except Exception:
+            pass  # Best-effort failure tracking
 
     # ==========================================================================
     # Postgres Operations (Persistent Storage)

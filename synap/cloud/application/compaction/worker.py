@@ -6,6 +6,7 @@ Runs periodically to keep compacted context fresh for active conversations.
 import asyncio
 import logging
 import time
+from functools import partial
 from typing import List, Optional, Dict, Any
 from datetime import datetime, timedelta, timezone
 
@@ -64,6 +65,11 @@ class CompactionWorker:
         self._threshold_cache: Dict[str, tuple[float, tuple[int, int, int, int]]] = {}
         self._semaphore = asyncio.Semaphore(max_concurrent_compactions)
         self._active_tasks: set = set()
+        # Conversation ids with a compaction task queued or running. The
+        # sweep no longer holds the lock while a task waits for a slot, so
+        # this set is what keeps two sweeps (regular and backlog) from
+        # queueing two tasks for the same conversation.
+        self._pending_compactions: set = set()
         self._backlog_page_size = max(1, backlog_page_size)
         self._backlog_pause = backlog_pause_seconds
         self._backlog_task: Optional[asyncio.Task] = None
@@ -161,45 +167,67 @@ class CompactionWorker:
                 should_compact, trigger = await self._should_compact_conversation(conv)
 
                 if should_compact:
-                    # Best-effort pre-check only: the real, token-scoped
-                    # acquisition happens inside the spawned task, after the
-                    # concurrency slot is granted (see _compact_conversation).
-                    if await self.storage.is_compaction_in_progress(
-                        conv["conversation_id"]
-                    ):
+                    conversation_id = conv["conversation_id"]
+                    # Claim the conversation before any await: the check and
+                    # the add run back-to-back inside one event-loop step, so
+                    # two sweeps (regular and backlog) cannot both pass and
+                    # queue two compactions for the same conversation while
+                    # the first task is still waiting for a slot.
+                    if conversation_id in self._pending_compactions:
                         logger.debug(
-                            f"Compaction lock not acquired for {conv['conversation_id']}, skipping"
+                            f"Compaction already queued for {conversation_id}, skipping"
                         )
                         continue
+                    self._pending_compactions.add(conversation_id)
 
-                    logger.info(
-                        f"Triggering compaction for {conv['conversation_id']} "
-                        f"(trigger: {trigger.value})"
-                    )
+                    spawned = False
+                    try:
+                        # Best-effort pre-check only: the real, token-scoped
+                        # acquisition happens inside the spawned task, after
+                        # the concurrency slot is granted (see
+                        # _compact_conversation).
+                        if await self.storage.is_compaction_in_progress(
+                            conversation_id
+                        ):
+                            logger.debug(
+                                f"Compaction lock not acquired for {conversation_id}, skipping"
+                            )
+                            continue
 
-                    # Load messages
-                    messages = await self._load_messages(conv["conversation_id"])
-
-                    if not messages:
-                        logger.warning(f"No messages found for {conv['conversation_id']}, skipping")
-                        continue
-
-                    # Trigger bounded async compaction
-                    task = asyncio.create_task(
-                        self._bounded_compact(
-                            conversation_id=conv["conversation_id"],
-                            instance_id=conv["instance_id"],
-                            client_id=conv.get("client_id", ""),
-                            messages=messages,
-                            trigger=trigger,
-                            user_id=conv.get("user_id"),
-                            customer_id=conv.get("customer_id"),
-                            scope_path=conv.get("scope_path"),
+                        logger.info(
+                            f"Triggering compaction for {conversation_id} "
+                            f"(trigger: {trigger.value})"
                         )
-                    )
-                    self._active_tasks.add(task)
-                    task.add_done_callback(self._active_tasks.discard)
-                    started.append(task)
+
+                        # Load messages
+                        messages = await self._load_messages(conversation_id)
+
+                        if not messages:
+                            logger.warning(f"No messages found for {conversation_id}, skipping")
+                            continue
+
+                        # Trigger bounded async compaction
+                        task = asyncio.create_task(
+                            self._bounded_compact(
+                                conversation_id=conversation_id,
+                                instance_id=conv["instance_id"],
+                                client_id=conv.get("client_id", ""),
+                                messages=messages,
+                                trigger=trigger,
+                                user_id=conv.get("user_id"),
+                                customer_id=conv.get("customer_id"),
+                                scope_path=conv.get("scope_path"),
+                            )
+                        )
+                        self._active_tasks.add(task)
+                        task.add_done_callback(
+                            partial(self._compaction_task_done, conversation_id)
+                        )
+                        started.append(task)
+                        spawned = True
+                    finally:
+                        if not spawned:
+                            self._pending_compactions.discard(conversation_id)
 
             except Exception as e:
                 logger.error(
@@ -207,6 +235,11 @@ class CompactionWorker:
                     exc_info=True
                 )
         return started
+
+    def _compaction_task_done(self, conversation_id: str, task: asyncio.Task) -> None:
+        """Release a conversation's pending claim once its task is finished."""
+        self._active_tasks.discard(task)
+        self._pending_compactions.discard(conversation_id)
 
     async def _get_active_conversations(self) -> List[Dict[str, Any]]:
         """
@@ -448,38 +481,23 @@ class CompactionWorker:
         customer_id: Optional[str] = None,
         client_id: Optional[str] = None,
         scope_path: Optional[Dict[str, str]] = None,
-        lock_token: Optional[str] = None,
     ):
         """Execute compaction for a conversation.
 
         The lock is acquired here — after the concurrency slot is granted —
-        unless a caller already holds one and passed its token. The token
-        used to be taken by the sweep before the semaphore wait, so a wait
-        longer than the lock TTL outlived the lock and a second compaction
-        could start while the first still ran. Inside the slot the wait is
-        over: acquire, re-verify, then compact.
+        so the slot wait can never outlive it. Acquisition is itself the
+        ownership check: the token is brand new, so no re-verify is needed
+        before the protected work, and the renewal loop aborts the work if
+        the lock is lost mid-run.
         """
         try:
-            token = lock_token
-            if token is None:
-                token = await self.storage.set_compaction_in_progress(conversation_id)
-                if not token:
-                    logger.debug(
-                        f"Compaction lock not acquired for {conversation_id}, skipping"
-                    )
-                    return
+            token = await self.storage.set_compaction_in_progress(conversation_id)
+            if not token:
+                logger.debug(
+                    f"Compaction lock not acquired for {conversation_id}, skipping"
+                )
+                return
             async with self.storage.held_compaction_lock(conversation_id, token):
-                # Re-verify ownership before the protected work: the refresh
-                # both extends the TTL and confirms this token still holds
-                # the lock after the slot wait.
-                if not await self.storage.refresh_compaction_lock(
-                    conversation_id, token
-                ):
-                    logger.warning(
-                        f"Compaction lock for {conversation_id} could not be "
-                        "confirmed as ours before the compaction started; aborting"
-                    )
-                    return
                 await self.manager.compact(
                     conversation_id=conversation_id,
                     instance_id=instance_id,
