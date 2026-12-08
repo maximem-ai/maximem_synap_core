@@ -28,7 +28,9 @@ class Stage1Worker(BaseIngestionWorker):
 
     # See BaseIngestionWorker.WORKER_COUNT_ENV: the env var startup.py reads to
     # size this stage's fleet; recovery uses it to spot retired workers.
+    # The default must match startup.py's for the same env var.
     WORKER_COUNT_ENV = "STAGE1_WORKER_COUNT"
+    DEFAULT_WORKER_COUNT = 1
 
     @property
     def tracing_span_name(self) -> str:

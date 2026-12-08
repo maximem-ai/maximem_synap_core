@@ -89,6 +89,21 @@ class BaseIngestionWorker(ABC):
     BASE_DELAY_SECONDS = 1
     MAX_DELAY_SECONDS = 60
 
+    # Cap on out-of-band requeues (the run loop's error path, outside the
+    # retry envelope above). A payload that keeps failing there — e.g. one
+    # that cannot even reach the retry block — would otherwise bounce
+    # between the input queue and the processing list forever. Past this
+    # many requeues the item is dead-lettered with a FAILED marker instead
+    # of being pushed back again.
+    MAX_REQUEUES = 3
+
+    # Fleet size assumed when WORKER_COUNT_ENV is unset. Must match the
+    # default startup.py reads for the same env var: recovery classifies a
+    # worker id as retired when its index is at or above the live count, so
+    # a default lower than startup's makes worker-0 drain the processing
+    # lists of workers that are running right now.
+    DEFAULT_WORKER_COUNT = 1
+
     # Circuit breaker (sliding window: opens if >80% of last 10 items failed)
     CIRCUIT_WINDOW_SIZE = 10
     CIRCUIT_FAILURE_RATIO = 0.8
@@ -203,9 +218,16 @@ class BaseIngestionWorker(ABC):
                 except Exception as e:
                     # Unexpected failure outside the retry envelope (e.g. the
                     # next-stage enqueue). Best-effort re-queue so the item is
-                    # not stranded on the processing list until a restart.
+                    # not stranded on the processing list until a restart —
+                    # capped at MAX_REQUEUES, so an item that keeps failing
+                    # here is dead-lettered with a FAILED marker instead of
+                    # bouncing between the two lists forever.
                     logger.error(f"Worker error: {e}", exc_info=True)
-                    await self._requeue_inflight()
+                    requeued = await self._requeue_inflight(error=str(e))
+                    if not requeued:
+                        # Dead-lettered: release the claim so the item does
+                        # not come back off the processing list.
+                        await self._ack_inflight()
                     await asyncio.sleep(1)
 
             except asyncio.CancelledError:
@@ -240,6 +262,14 @@ class BaseIngestionWorker(ABC):
         4 → 2), workers 2 and 3 never start again, so anything left on their
         lists would stay stuck forever. Lists of live workers are skipped —
         their items are in-flight right now, not orphaned.
+
+        Single-instance assumption: recovery identifies orphaned work purely
+        by worker id, so exactly one worker process may run per worker_id.
+        A second process started with the same id would drain this list at
+        startup and re-queue items the first process is still working on.
+        Deployments must guarantee one instance per id (startup.py hands out
+        distinct index-based ids; a container orchestrator must not run two
+        replicas of the same stage with the same index).
         """
         recovered = await self._drain_processing_list(self.processing_queue)
         recovered += await self._recover_retired_workers()
@@ -286,7 +316,12 @@ class BaseIngestionWorker(ABC):
         if prefix is None or self.WORKER_COUNT_ENV is None:
             return 0
         try:
-            live_count = int(os.environ.get(self.WORKER_COUNT_ENV, "1"))
+            # Same default startup.py applies when the env var is unset.
+            # A lower guess here would classify live workers as retired and
+            # steal their in-flight items (worker-0 draining worker-1/2).
+            live_count = int(os.environ.get(
+                self.WORKER_COUNT_ENV, str(self.DEFAULT_WORKER_COUNT)
+            ))
         except ValueError:
             logger.warning(
                 "ingestion_worker_retired_scan_skipped worker_id=%s stage=%s env=%s",
@@ -341,21 +376,56 @@ class BaseIngestionWorker(ABC):
         self._inflight_raw = None
         await self._redis.lrem(self.processing_queue, 1, raw)
 
-    async def _requeue_inflight(self):
+    async def _requeue_inflight(self, error: Optional[str] = None) -> bool:
         """Best-effort: put the claimed item back on the input queue.
 
         Re-queue BEFORE removing from the processing list — the reverse order
         could lose the item if the process dies in between. The worst case of
         this order is a duplicate (item on both lists), which the next
         recovery re-drives; ingestion is at-least-once by design.
+
+        Each requeue carries an attempt counter inside the payload. Past
+        MAX_REQUEUES the item is dead-lettered with a FAILED marker instead
+        of being pushed back again, and False is returned so the caller can
+        release the claim — a payload that keeps failing outside the retry
+        envelope must not cycle between the two lists forever.
+
+        Returns True when the item was requeued (or nothing was claimed),
+        False when it hit the cap and was dead-lettered instead.
         """
         raw = self._inflight_raw
         if raw is None:
-            return
-        self._inflight_raw = None
+            return True
+        import json
+
+        requeues = 0
+        decoded = None
         try:
+            decoded = json.loads(raw)
+            if isinstance(decoded, dict):
+                requeues = int(decoded.get("_requeues", 0)) + 1
+        except Exception:  # noqa: BLE001 — the counter is best-effort
+            pass
+        if requeues > self.MAX_REQUEUES:
+            await self._send_to_dlq(
+                decoded if isinstance(decoded, dict) else {},
+                f"requeued {requeues - 1} time(s) on the error path without "
+                f"leaving it; giving up: {error}",
+                status="FAILED",
+            )
+            # The claim stays on the processing list; the caller acks it.
+            return False
+        self._inflight_raw = None
+        claimed_raw = raw
+        try:
+            # Rewrite the payload with the bumped counter, but LREM the
+            # original bytes: the processing list holds what the claim
+            # moved, and the removal must match those exact bytes.
+            if isinstance(decoded, dict) and requeues:
+                decoded["_requeues"] = requeues
+                raw = json.dumps(decoded)
             await self._redis.lpush(self.input_queue, raw)
-            await self._redis.lrem(self.processing_queue, 1, raw)
+            await self._redis.lrem(self.processing_queue, 1, claimed_raw)
         except Exception as e:
             # Redis unreachable: the item stays on the processing list and the
             # next start's recovery picks it up.
@@ -363,6 +433,7 @@ class BaseIngestionWorker(ABC):
                 "ingestion_worker_requeue_failed worker_id=%s stage=%s error=%s",
                 self._worker_id, self.stage.value, e,
             )
+        return True
 
     async def _dequeue(self, timeout: int = 5) -> Optional[Dict[str, Any]]:
         """Claim the next item by atomically moving it to the processing list."""
@@ -386,7 +457,29 @@ class BaseIngestionWorker(ABC):
         if payload is None:
             return None
         self._inflight_raw = payload
-        item = json.loads(payload)
+        try:
+            item = json.loads(payload)
+        except (ValueError, UnicodeDecodeError):
+            # The claimed bytes are not valid JSON and never will be.
+            # Leaving them claimed would bring them back after every
+            # restart, forever. Terminal state instead: dead-letter the
+            # raw payload and release the claim.
+            logger.error(
+                "ingestion_worker_invalid_json worker_id=%s stage=%s input_queue=%s",
+                self._worker_id, self.stage.value, self.input_queue,
+            )
+            await self._send_to_dlq(
+                {"raw_payload": payload if isinstance(payload, str)
+                 else bytes(payload).decode("utf-8", errors="replace")},
+                "invalid JSON on the input queue",
+                status="FAILED",
+            )
+            await self._ack_inflight()
+            return None
+        # Internal requeue counter (see _requeue_inflight): plumbing for the
+        # error path only — never forwarded to process() or the next stage.
+        if isinstance(item, dict):
+            item.pop("_requeues", None)
         logger.info(
             "ingestion_worker_dequeued worker_id=%s stage=%s ingestion_id=%s input_queue=%s processing_queue=%s",
             self._worker_id,
@@ -416,7 +509,25 @@ class BaseIngestionWorker(ABC):
         payload: Dict[str, Any],
     ) -> Optional[Dict[str, Any]]:
         """Process with exponential backoff retry."""
-        ingestion_id = UUID(payload.get("ingestion_id"))
+        try:
+            ingestion_id = UUID(payload.get("ingestion_id"))
+        except (TypeError, ValueError):
+            # A payload without a usable ingestion id raises before the
+            # retry block, so the run loop's error path would requeue it
+            # and the same line would raise again — forever. It can never
+            # succeed, so the attempt cap is zero: dead-letter immediately
+            # with a FAILED marker. There is no status row to flip: the id
+            # never keyed one (rows are created with the UUID at enqueue),
+            # so the FAILED state lives on the DLQ entry.
+            raw_id = payload.get("ingestion_id")
+            logger.error(
+                "ingestion_worker_invalid_ingestion_id worker_id=%s stage=%s ingestion_id=%r",
+                self._worker_id, self.stage.value, raw_id,
+            )
+            await self._send_to_dlq(
+                payload, f"invalid ingestion_id: {raw_id!r}", status="FAILED",
+            )
+            return None
         last_error = None
 
         # Restore the trace context from the originating HTTP request so that
@@ -660,13 +771,26 @@ class BaseIngestionWorker(ABC):
             tags=trace,
         )
 
-    async def _send_to_dlq(self, payload: Dict[str, Any], error: str):
-        """Send failed item to per-client dead letter queue."""
+    async def _send_to_dlq(
+        self, payload: Dict[str, Any], error: str,
+        status: Optional[str] = None,
+    ):
+        """Send failed item to per-client dead letter queue.
+
+        `status` stamps a terminal-state marker on the DLQ entry for paths
+        that never had (or never reached) a status row — e.g. a payload
+        whose ingestion id cannot be parsed.
+        """
         import json
 
+        # Dead-letter sources include malformed payloads, so the nested
+        # client-id lookup must not assume dict shapes anywhere.
+        request = payload.get("request")
+        scope = request.get("scope") if isinstance(request, dict) else None
         client_id = (
             payload.get("client_id")
-            or payload.get("request", {}).get("scope", {}).get("client_id", "_unknown")
+            or (scope.get("client_id") if isinstance(scope, dict) else None)
+            or "_unknown"
         )
         dlq_key = f"synap:ingestion:dlq:{self.stage.value}:{client_id}"
         dlq_payload = {
@@ -675,6 +799,8 @@ class BaseIngestionWorker(ABC):
             "failed_at": datetime.now(timezone.utc).isoformat(),
             "worker_id": self._worker_id,
         }
+        if status is not None:
+            dlq_payload["status"] = status
         dlq_len = await self._redis.lpush(dlq_key, json.dumps(dlq_payload))
         logger.error(
             "ingestion_worker_sent_dlq worker_id=%s stage=%s ingestion_id=%s dlq=%s dlq_length=%s error=%s",

@@ -73,3 +73,26 @@ Expected event sequence:
    - `ingestion_worker_sent_dlq`
    - `ingestion_worker_terminal_failed`
 
+
+## Single-Instance-per-Worker-ID Requirement
+
+Crash recovery identifies orphaned work purely by worker id: at startup, a
+worker drains its own processing list (and the lists of retired worker
+indexes). This only stays correct if **exactly one worker process runs per
+worker_id**. A second process started with the same id would drain the list
+at startup and re-queue items the first process is still working on.
+`startup.py` hands out distinct index-based ids; a container orchestrator
+must not run two replicas of the same stage with the same index.
+
+## Undriveable Payloads
+
+Items that can never be processed do not cycle forever:
+
+- A payload whose `ingestion_id` is missing or not a UUID is dead-lettered
+  immediately (DLQ entry stamped `status: FAILED`; no status row exists to
+  flip, because the id never keyed one).
+- Raw bytes that are not valid JSON are dead-lettered and the claim is
+  released, instead of coming back after every restart.
+- An item that keeps failing outside the retry envelope (e.g. the
+  next-stage enqueue) is requeued at most `MAX_REQUEUES` times (3), then
+  dead-lettered with a `status: FAILED` marker.

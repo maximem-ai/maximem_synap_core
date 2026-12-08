@@ -295,3 +295,150 @@ async def test_retired_scan_stays_off_without_count_env(
         f"{BaseIngestionWorker.PROCESSING_KEY_PREFIX}:stage1-worker-1", 0, -1
     ) == [raw_retired]
     assert await redis.llen(worker.input_queue) == 0
+
+
+# --- Review follow-ups: undriveable payloads must not cycle forever ---
+
+def _dlq_key(worker, payload):
+    """Mirror BaseIngestionWorker._send_to_dlq's per-client DLQ key."""
+    request = payload.get("request")
+    scope = request.get("scope") if isinstance(request, dict) else None
+    client_id = (
+        payload.get("client_id")
+        or (scope.get("client_id") if isinstance(scope, dict) else None)
+        or "_unknown"
+    )
+    return f"synap:ingestion:dlq:{worker.stage.value}:{client_id}"
+
+
+async def test_invalid_ingestion_id_is_dead_lettered_not_requeued(
+    worker, redis, sample_payload
+):
+    """A payload whose ingestion_id cannot parse raises before the retry
+    block; requeueing it would raise the same line forever. It is
+    dead-lettered with a FAILED marker and the claim is released."""
+    bad = {**sample_payload, "ingestion_id": "not-a-uuid"}
+    await redis.lpush(worker.input_queue, json.dumps(bad))
+
+    worker_task = asyncio.create_task(worker.run())
+    await asyncio.sleep(0.5)
+    await worker.stop()
+    await asyncio.sleep(0.1)
+    worker_task.cancel()
+    try:
+        await worker_task
+    except asyncio.CancelledError:
+        pass
+
+    # Not requeued, not stranded on the processing list.
+    assert await redis.llen(worker.input_queue) == 0
+    assert await redis.llen(worker.processing_queue) == 0
+
+    dlq = await redis.lrange(_dlq_key(worker, bad), 0, -1)
+    assert len(dlq) == 1
+    entry = json.loads(dlq[0])
+    assert entry["status"] == "FAILED"
+    assert "invalid ingestion_id" in entry["error"]
+
+
+async def test_invalid_json_is_acked_and_dead_lettered(
+    worker, redis, sample_payload
+):
+    """Raw bytes that are not valid JSON are dead-lettered and the claim
+    released, instead of staying on the processing list and coming back
+    after every restart."""
+    await redis.lpush(worker.input_queue, "this is not json")
+
+    worker_task = asyncio.create_task(worker.run())
+    await asyncio.sleep(0.5)
+    await worker.stop()
+    await asyncio.sleep(0.1)
+    worker_task.cancel()
+    try:
+        await worker_task
+    except asyncio.CancelledError:
+        pass
+
+    assert await redis.llen(worker.input_queue) == 0
+    assert await redis.llen(worker.processing_queue) == 0
+
+    dlq = await redis.lrange(
+        f"synap:ingestion:dlq:{worker.stage.value}:_unknown", 0, -1
+    )
+    assert len(dlq) == 1
+    entry = json.loads(dlq[0])
+    assert entry["status"] == "FAILED"
+    assert "invalid JSON" in entry["error"]
+    assert entry["raw_payload"] == "this is not json"
+
+
+async def test_error_path_requeue_cap_dead_letters_persistent_failures(
+    worker, redis, sample_payload
+):
+    """An item that keeps failing outside the retry envelope is requeued at
+    most MAX_REQUEUES times, then dead-lettered with a FAILED marker."""
+    await redis.lpush(worker.input_queue, json.dumps(sample_payload))
+
+    worker._enqueue_next = AsyncMock(side_effect=RuntimeError("redis down"))
+    worker.MAX_REQUEUES = 1
+
+    worker_task = asyncio.create_task(worker.run())
+    # The error path sleeps 1s between passes; two passes plus the cap
+    # decision need more than one window.
+    await asyncio.sleep(2.5)
+    await worker.stop()
+    await asyncio.sleep(0.1)
+    worker_task.cancel()
+    try:
+        await worker_task
+    except asyncio.CancelledError:
+        pass
+
+    # Capped: gone from both lists, present on the DLQ with FAILED.
+    assert await redis.llen(worker.input_queue) == 0
+    assert await redis.llen(worker.processing_queue) == 0
+    dlq = await redis.lrange(_dlq_key(worker, sample_payload), 0, -1)
+    assert len(dlq) == 1
+    entry = json.loads(dlq[0])
+    assert entry["status"] == "FAILED"
+    assert "giving up" in entry["error"]
+
+
+class Stage23ShapedTestWorker(ConcreteTestWorker):
+    """Mirrors Stage23Worker's recovery configuration: startup.py defaults
+    this stage's fleet to 3 when its env var is unset."""
+
+    WORKER_COUNT_ENV = "STAGE23_WORKER_COUNT"
+    DEFAULT_WORKER_COUNT = 3
+
+
+async def test_unset_count_env_falls_back_to_startup_default(
+    redis, mock_status_tracker, mock_reporting, sample_payload, monkeypatch
+):
+    """With the count env var unset, recovery assumes startup.py's default
+    fleet size — not 1. The old behaviour (default 1 while startup starts 3)
+    made worker-0 drain live workers' processing lists."""
+    monkeypatch.delenv("STAGE23_WORKER_COUNT", raising=False)
+    worker = Stage23ShapedTestWorker(
+        redis=redis,
+        status_tracker=mock_status_tracker,
+        reporting=mock_reporting,
+        worker_id="stage23-worker-0",
+    )
+
+    raw_live1 = json.dumps({**sample_payload, "n": 1})
+    raw_live2 = json.dumps({**sample_payload, "n": 2})
+    raw_retired = json.dumps({**sample_payload, "n": 3})
+    prefix = BaseIngestionWorker.PROCESSING_KEY_PREFIX
+    await redis.lpush(f"{prefix}:stage23-worker-1", raw_live1)
+    await redis.lpush(f"{prefix}:stage23-worker-2", raw_live2)
+    await redis.lpush(f"{prefix}:stage23-worker-3", raw_retired)
+
+    await worker._recover_inflight()
+
+    # Workers 1 and 2 are live under the shared default (3): untouched.
+    assert await redis.lrange(f"{prefix}:stage23-worker-1", 0, -1) == [raw_live1]
+    assert await redis.lrange(f"{prefix}:stage23-worker-2", 0, -1) == [raw_live2]
+    # Worker 3 is beyond the default fleet: drained.
+    assert await redis.llen(f"{prefix}:stage23-worker-3") == 0
+    assert json.loads(await redis.lpop(worker.input_queue))["n"] == 3

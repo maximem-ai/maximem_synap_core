@@ -156,14 +156,27 @@ class PriorityQueueRouter:
                             ingestion_id = None
                             client_id = None
 
+                        # One length read for both the span and the log
+                        # line — two LLENs per routed item doubled the
+                        # round trips for nothing.
+                        stage1_len = await self._redis.llen(self.STAGE1_QUEUE)
+
                         async with start_span("ingestion.router", {
                             "synap.ingestion_id": ingestion_id or "",
                             "synap.source_priority": priority.value,
                             "synap.client_id": client_id or "",
                         }):
-                            set_current_span_attributes({
-                                "synap.stage1_queue_length": await self._redis.llen(self.STAGE1_QUEUE),
-                            })
+                            # Keep the enqueue_stage1 span: dashboards and
+                            # traces key on it as the router→stage1 hop,
+                            # even though the enqueue itself is now the
+                            # atomic LMOVE in the dequeue above.
+                            async with start_span("ingestion.router.enqueue_stage1", {
+                                "synap.ingestion_id": ingestion_id or "",
+                                "synap.destination_queue": self.STAGE1_QUEUE,
+                            }):
+                                set_current_span_attributes({
+                                    "synap.stage1_queue_length": stage1_len,
+                                })
 
                         logger.info(
                             "ingestion_router_routed ingestion_id=%s client_id=%s priority=%s destination_queue=%s destination_length=%s",
@@ -171,7 +184,7 @@ class PriorityQueueRouter:
                             client_id,
                             priority.value,
                             self.STAGE1_QUEUE,
-                            await self._redis.llen(self.STAGE1_QUEUE),
+                            stage1_len,
                         )
                         routed = True
                         break  # Re-check from highest priority
