@@ -73,13 +73,30 @@ async def test_compaction_lock_context_manager_yields_none_when_held(storage):
 @pytest.mark.asyncio
 async def test_expired_run_cannot_release_through_the_context_manager(storage, monkeypatch):
     # First run acquires with a tiny TTL that expires while it works.
-    async with storage.compaction_lock("conv-1", ttl_seconds=1) as first_token:
-        assert first_token
-        # The lock expires and a second run takes over before the first
-        # run's context manager exits.
-        await asyncio.sleep(1.1)
-        second_token = await storage.set_compaction_in_progress("conv-1")
-        assert second_token
+    first_completed = False
+
+    async def first_run():
+        nonlocal first_completed
+        async with storage.compaction_lock("conv-1", ttl_seconds=1) as first_token:
+            assert first_token
+            # The lock expires and a second run takes over before the first
+            # run's context manager exits.
+            await asyncio.sleep(3)
+            first_completed = True
+
+    task = asyncio.create_task(first_run())
+    await asyncio.sleep(1.1)
+    second_token = await storage.set_compaction_in_progress("conv-1")
+    assert second_token
+
+    # The renewal loop sees the loss and cancels the first run: an expired
+    # run must not keep writing without its lock.
+    try:
+        await asyncio.wait_for(asyncio.shield(task), timeout=4)
+    except (asyncio.CancelledError, asyncio.TimeoutError):
+        pass
+    assert first_completed is False
+
     # The first run's exit must not have deleted the second run's lock.
     assert await storage.is_compaction_in_progress("conv-1") is True
     await storage.clear_compaction_in_progress("conv-1", second_token)

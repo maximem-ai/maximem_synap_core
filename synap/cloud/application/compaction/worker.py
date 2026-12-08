@@ -161,11 +161,12 @@ class CompactionWorker:
                 should_compact, trigger = await self._should_compact_conversation(conv)
 
                 if should_compact:
-                    # Atomically acquire lock (SET NX, token-based)
-                    lock_token = await self.storage.set_compaction_in_progress(
+                    # Best-effort pre-check only: the real, token-scoped
+                    # acquisition happens inside the spawned task, after the
+                    # concurrency slot is granted (see _compact_conversation).
+                    if await self.storage.is_compaction_in_progress(
                         conv["conversation_id"]
-                    )
-                    if not lock_token:
+                    ):
                         logger.debug(
                             f"Compaction lock not acquired for {conv['conversation_id']}, skipping"
                         )
@@ -180,9 +181,6 @@ class CompactionWorker:
                     messages = await self._load_messages(conv["conversation_id"])
 
                     if not messages:
-                        await self.storage.clear_compaction_in_progress(
-                            conv["conversation_id"], lock_token
-                        )
                         logger.warning(f"No messages found for {conv['conversation_id']}, skipping")
                         continue
 
@@ -197,7 +195,6 @@ class CompactionWorker:
                             user_id=conv.get("user_id"),
                             customer_id=conv.get("customer_id"),
                             scope_path=conv.get("scope_path"),
-                            lock_token=lock_token,
                         )
                     )
                     self._active_tasks.add(task)
@@ -453,9 +450,36 @@ class CompactionWorker:
         scope_path: Optional[Dict[str, str]] = None,
         lock_token: Optional[str] = None,
     ):
-        """Execute compaction for a conversation."""
+        """Execute compaction for a conversation.
+
+        The lock is acquired here — after the concurrency slot is granted —
+        unless a caller already holds one and passed its token. The token
+        used to be taken by the sweep before the semaphore wait, so a wait
+        longer than the lock TTL outlived the lock and a second compaction
+        could start while the first still ran. Inside the slot the wait is
+        over: acquire, re-verify, then compact.
+        """
         try:
-            async with self.storage.held_compaction_lock(conversation_id, lock_token):
+            token = lock_token
+            if token is None:
+                token = await self.storage.set_compaction_in_progress(conversation_id)
+                if not token:
+                    logger.debug(
+                        f"Compaction lock not acquired for {conversation_id}, skipping"
+                    )
+                    return
+            async with self.storage.held_compaction_lock(conversation_id, token):
+                # Re-verify ownership before the protected work: the refresh
+                # both extends the TTL and confirms this token still holds
+                # the lock after the slot wait.
+                if not await self.storage.refresh_compaction_lock(
+                    conversation_id, token
+                ):
+                    logger.warning(
+                        f"Compaction lock for {conversation_id} could not be "
+                        "confirmed as ours before the compaction started; aborting"
+                    )
+                    return
                 await self.manager.compact(
                     conversation_id=conversation_id,
                     instance_id=instance_id,

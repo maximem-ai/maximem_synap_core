@@ -692,19 +692,23 @@ async def _run_transcript_compaction(
     try:
         from synap.cloud.application.compaction import CompactionTriggerType
 
-        messages = await storage.load_conversation_messages(conversation_id)
-        if not messages:
-            logger.warning(
-                f"Transcript-push compaction: no messages found for "
-                f"{conversation_id}, skipping"
-            )
-            return
-
-        # force=True is LOAD-BEARING: with force=False and no prior
-        # compaction, manager.compact overwrites the caller's trigger_type
-        # with its own detection (manager.py should_compact fallback) — the
-        # promotion guard's trigger_type signal would be lost.
         async with storage.held_compaction_lock(conversation_id, lock_token):
+            # Loaded inside the lock so every exit releases the owning token.
+            # The empty-messages early return used to run outside this block,
+            # leaving the lock held until TTL and blocking retries; a failed
+            # load left it held the same way.
+            messages = await storage.load_conversation_messages(conversation_id)
+            if not messages:
+                logger.warning(
+                    f"Transcript-push compaction: no messages found for "
+                    f"{conversation_id}, skipping"
+                )
+                return
+
+            # force=True is LOAD-BEARING: with force=False and no prior
+            # compaction, manager.compact overwrites the caller's trigger_type
+            # with its own detection (manager.py should_compact fallback) — the
+            # promotion guard's trigger_type signal would be lost.
             result = await manager.compact(
                 conversation_id=conversation_id,
                 instance_id=instance_id,
