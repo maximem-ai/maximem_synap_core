@@ -770,11 +770,22 @@ class Stage4Organizer:
                     # lives inside the storage method. hasattr guards older
                     # storage impls.
                     if hasattr(self._storage, "suppress_retired_value_echoes"):
+                        # The deferred supersessions' old rows are still
+                        # current in the database at this point (their
+                        # retirement runs only after this document's vectors
+                        # are on disk). Hand them to the sweep as pending
+                        # retirements so an assistant restatement of the
+                        # replaced value cannot slip through as a live fact.
+                        # Nothing is retired early: if the replacement write
+                        # fails, the old row was never touched.
                         suppressed_echo_ids = await self._storage.suppress_retired_value_echoes(
                             memories=memories_to_persist,
                             scope=scope,
                             already_skipped_ids={
                                 a.new_memory_id for a in ku_result.skips
+                            },
+                            pending_retirement_ids={
+                                a.old_memory_id for a in pending_supersessions
                             },
                             http_correlation_id=http_correlation_id,
                             ingestion_id=ingestion_id,
@@ -1075,12 +1086,14 @@ class Stage4Organizer:
                     f"failed ({len(pending_supersessions)} old memory(ies) kept)"
                 )
             else:
+                failed_supersessions: list = []
                 try:
                     superseded_count = await self._storage.execute_supersessions(
                         actions=pending_supersessions,
                         scope=scope,
                         http_correlation_id=http_correlation_id,
                         ingestion_id=ingestion_id,
+                        failed_actions=failed_supersessions,
                     )
                 except Exception as e:  # noqa: BLE001 — never fail a persist
                     logger.error(
@@ -1088,6 +1101,24 @@ class Stage4Organizer:
                         e, exc_info=True,
                     )
                     failures.append(f"knowledge_update supersession: {e}")
+                else:
+                    # The coordinator's per-action catch keeps the batch going,
+                    # which used to hide a partial retirement from this
+                    # handler: the ingest reported completion while the old
+                    # fact and its replacement were both still current.
+                    # Record each failed action so the ingest reports the
+                    # incompleteness.
+                    for action in failed_supersessions:
+                        logger.error(
+                            "Knowledge-update: supersession action failed; old memory "
+                            "%s kept serving next to its replacement %s",
+                            action.old_memory_id, action.new_memory_id,
+                        )
+                        failures.append(
+                            f"knowledge_update supersession: old memory "
+                            f"{action.old_memory_id} not retired (replacement "
+                            f"{action.new_memory_id}); both may be current"
+                        )
 
         # Graph lifecycle: KU retired memories above, before this document's
         # graph write existed. Now that it does, release their graph support.
