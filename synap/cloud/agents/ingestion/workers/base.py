@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import os
 import time
 from abc import ABC, abstractmethod
 from collections import deque
@@ -54,6 +55,14 @@ class BaseIngestionWorker(ABC):
     # is what a bare BRPOP could never do: an item popped but not processed
     # was simply gone, and its status row stayed `processing` forever.
     PROCESSING_KEY_PREFIX = "synap:ingestion:processing"
+
+    # Name of the env var that sized this stage's fleet at startup (e.g.
+    # "STAGE1_WORKER_COUNT" — see startup.py). Declared by each concrete
+    # worker: startup recovery also drains processing lists of retired
+    # workers (indexes at or above the configured live count), and this is
+    # what tells a retired id from a live one. Left as None by stages that
+    # do not opt in — recovery then only visits the worker's own list.
+    WORKER_COUNT_ENV: Optional[str] = None
 
     # Retry config.
     #
@@ -219,26 +228,110 @@ class BaseIngestionWorker(ABC):
         in-flight item. Status rows of recovered items still read `processing`
         until the re-driven item reaches a terminal state — the item is not
         lost, and the next status update resolves the row.
+
+        Each move is an LMOVE: the item is either still on the processing
+        list or already back on the input queue, never in between. The
+        RPOP + LPUSH pair this replaces had a window between the two calls
+        where the item was on neither list — a crash there would have lost
+        the very item this recovery exists to save.
+
+        Beyond this worker's own list, processing lists of *retired* workers
+        are drained too: when the fleet scales down (e.g. STAGE1_WORKER_COUNT
+        4 → 2), workers 2 and 3 never start again, so anything left on their
+        lists would stay stuck forever. Lists of live workers are skipped —
+        their items are in-flight right now, not orphaned.
         """
-        recovered = 0
-        try:
-            while True:
-                raw = await self._redis.rpop(self.processing_queue)
-                if raw is None:
-                    break
-                await self._redis.lpush(self.input_queue, raw)
-                recovered += 1
-        except Exception as e:
-            logger.warning(
-                "ingestion_worker_recovery_failed worker_id=%s stage=%s error=%s",
-                self._worker_id, self.stage.value, e,
-            )
-            return
+        recovered = await self._drain_processing_list(self.processing_queue)
+        recovered += await self._recover_retired_workers()
         if recovered:
             logger.warning(
                 "ingestion_worker_recovered_inflight worker_id=%s stage=%s count=%d processing_queue=%s",
                 self._worker_id, self.stage.value, recovered, self.processing_queue,
             )
+
+    async def _drain_processing_list(self, processing_queue: str) -> int:
+        """Atomically move every item on a processing list back to the input queue.
+
+        Returns how many items were moved; on a Redis failure the items left
+        behind stay on the processing list for the next recovery.
+        """
+        recovered = 0
+        try:
+            while True:
+                raw = await self._redis.lmove(
+                    processing_queue, self.input_queue, src="RIGHT", dest="LEFT"
+                )
+                if raw is None:
+                    break
+                recovered += 1
+        except Exception as e:
+            logger.warning(
+                "ingestion_worker_recovery_failed worker_id=%s stage=%s processing_queue=%s recovered=%d error=%s",
+                self._worker_id, self.stage.value, processing_queue, recovered, e,
+            )
+        return recovered
+
+    async def _recover_retired_workers(self) -> int:
+        """Drain processing lists of workers whose index is no longer deployed.
+
+        A worker id is `<prefix>-<index>`; the same env var that sized the
+        fleet at startup (see startup.py) says how many indexes are live now.
+        Live indexes are skipped so in-flight work is never reclaimed, and
+        lists belonging to other stages never match the scan. When the
+        concrete worker does not declare its count env var — or the id is not
+        index-shaped — there is no safe way to tell a retired id from a live
+        one, so this stays off.
+        """
+        prefix = self._worker_id_prefix
+        if prefix is None or self.WORKER_COUNT_ENV is None:
+            return 0
+        try:
+            live_count = int(os.environ.get(self.WORKER_COUNT_ENV, "1"))
+        except ValueError:
+            logger.warning(
+                "ingestion_worker_retired_scan_skipped worker_id=%s stage=%s env=%s",
+                self._worker_id, self.stage.value, self.WORKER_COUNT_ENV,
+            )
+            return 0
+
+        recovered = 0
+        pattern = f"{self.PROCESSING_KEY_PREFIX}:{prefix}-*"
+        live_prefix = f"{prefix}-"
+        cursor = 0
+        try:
+            while True:
+                cursor, keys = await self._redis.scan(
+                    cursor, match=pattern, count=100
+                )
+                for key in keys:
+                    if isinstance(key, bytes):
+                        key = key.decode()
+                    suffix = key[len(self.PROCESSING_KEY_PREFIX) + 1 + len(live_prefix):]
+                    if not suffix.isdigit() or int(suffix) < live_count:
+                        # A live worker owns this list: its items are being
+                        # processed right now, not orphaned.
+                        continue
+                    recovered += await self._drain_processing_list(key)
+                if cursor == 0:
+                    break
+        except Exception as e:
+            logger.warning(
+                "ingestion_worker_retired_scan_failed worker_id=%s stage=%s error=%s",
+                self._worker_id, self.stage.value, e,
+            )
+        return recovered
+
+    @property
+    def _worker_id_prefix(self) -> Optional[str]:
+        """Fleet prefix of an index-style worker id ('stage1-worker-3' → 'stage1-worker').
+
+        Returns None when the id does not end in a numeric index (e.g. ad-hoc
+        test ids); retired-worker recovery then does nothing.
+        """
+        prefix, sep, index = self._worker_id.rpartition("-")
+        if not sep or not index.isdigit():
+            return None
+        return prefix
 
     async def _ack_inflight(self):
         """Remove the claimed item from the processing list (commit point)."""

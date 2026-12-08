@@ -71,6 +71,10 @@ class Stage23Worker(BaseIngestionWorker):
     to reduce queue overhead.
     """
 
+    # See BaseIngestionWorker.WORKER_COUNT_ENV: the env var startup.py reads to
+    # size this stage's fleet; recovery uses it to spot retired workers.
+    WORKER_COUNT_ENV = "STAGE23_WORKER_COUNT"
+
     @property
     def tracing_span_name(self) -> str:
         return "ingestion.stage23"

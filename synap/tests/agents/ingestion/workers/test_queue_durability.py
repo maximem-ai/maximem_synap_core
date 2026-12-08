@@ -9,7 +9,7 @@ same (stable, index-based) worker_id re-queues whatever it finds unacked.
 """
 import asyncio
 import json
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -144,3 +144,154 @@ async def test_cancelled_midflight_item_is_recovered_on_restart(
     assert result is not None
     _, payload = result
     assert json.loads(payload)["ingestion_id"] == sample_payload["ingestion_id"]
+
+
+class IndexTestWorker(ConcreteTestWorker):
+    """Test worker that opts into retired-worker recovery (mirrors the stage workers)."""
+
+    WORKER_COUNT_ENV = "STAGE1_WORKER_COUNT"
+
+
+async def _make_index_worker(redis, mock_status_tracker, mock_reporting, index=0):
+    return IndexTestWorker(
+        redis=redis,
+        status_tracker=mock_status_tracker,
+        reporting=mock_reporting,
+        worker_id=f"stage1-worker-{index}",
+    )
+
+
+async def test_recovery_survives_interruption_between_moves(
+    worker, redis, sample_payload
+):
+    """Recovery is atomic per item: an interruption loses and duplicates nothing.
+
+    The RPOP + LPUSH pair this recovery used to run had a window between the
+    two calls where the item sat on neither list — a crash there lost the
+    very item recovery exists to save. LMOVE closes it: the item is either
+    still on the processing list or already back on the input queue.
+    """
+    raw_a = json.dumps({**sample_payload, "n": 1})
+    raw_b = json.dumps({**sample_payload, "n": 2})
+    await redis.lpush(worker.processing_queue, raw_a, raw_b)
+
+    real_lmove = redis.lmove
+    calls = {"n": 0}
+
+    async def flaky_lmove(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return await real_lmove(*args, **kwargs)
+        raise ConnectionError("redis connection dropped mid-recovery")
+
+    with patch.object(worker._redis, "lmove", flaky_lmove):
+        await worker._recover_inflight()
+
+    # The first move landed; the second item never left the processing list.
+    on_input = await redis.lrange(worker.input_queue, 0, -1)
+    assert sorted(on_input) == sorted([raw_a, raw_b][:1])
+    on_processing = await redis.lrange(worker.processing_queue, 0, -1)
+    assert sorted(on_processing) == sorted([raw_a, raw_b][1:])
+
+    # The restarted recovery finishes the job — nothing lost, nothing duplicated.
+    await worker._recover_inflight()
+    on_input = await redis.lrange(worker.input_queue, 0, -1)
+    assert sorted(on_input) == [raw_a, raw_b]
+    assert await redis.llen(worker.processing_queue) == 0
+
+
+async def test_recovery_drains_retired_worker_queues(
+    redis, mock_status_tracker, mock_reporting, sample_payload, monkeypatch
+):
+    """A scaled-down restart re-queues work stranded on retired workers' lists.
+
+    With STAGE1_WORKER_COUNT=1, lists of stage1-worker-1 and beyond belong to
+    workers that will never start again; their items would stay stuck forever.
+    """
+    monkeypatch.setenv("STAGE1_WORKER_COUNT", "1")
+    worker = await _make_index_worker(redis, mock_status_tracker, mock_reporting)
+
+    raw_own = json.dumps({**sample_payload, "n": 1})
+    raw_retired1 = json.dumps({**sample_payload, "n": 2})
+    raw_retired2 = json.dumps({**sample_payload, "n": 3})
+    raw_other_stage = json.dumps({**sample_payload, "n": 4})
+    await redis.lpush(worker.processing_queue, raw_own)
+    await redis.lpush(
+        f"{BaseIngestionWorker.PROCESSING_KEY_PREFIX}:stage1-worker-1", raw_retired1
+    )
+    await redis.lpush(
+        f"{BaseIngestionWorker.PROCESSING_KEY_PREFIX}:stage1-worker-2", raw_retired2
+    )
+    # Another stage's list must never be touched by a stage1 worker's scan.
+    await redis.lpush(
+        f"{BaseIngestionWorker.PROCESSING_KEY_PREFIX}:stage23-worker-0", raw_other_stage
+    )
+
+    await worker._recover_inflight()
+
+    on_input = await redis.lrange(worker.input_queue, 0, -1)
+    assert sorted(on_input) == sorted([raw_own, raw_retired1, raw_retired2])
+    assert await redis.lrange(
+        f"{BaseIngestionWorker.PROCESSING_KEY_PREFIX}:stage23-worker-0", 0, -1
+    ) == [raw_other_stage]
+
+
+async def test_recovery_never_reclaims_live_worker_queues(
+    redis, mock_status_tracker, mock_reporting, sample_payload, monkeypatch
+):
+    """Retired-worker recovery skips lists owned by live workers.
+
+    An item on a live worker's processing list is in-flight right now, not
+    orphaned — reclaiming it would double-process the work.
+    """
+    monkeypatch.setenv("STAGE1_WORKER_COUNT", "2")
+    worker = await _make_index_worker(redis, mock_status_tracker, mock_reporting)
+
+    raw_own = json.dumps({**sample_payload, "n": 1})
+    raw_live = json.dumps({**sample_payload, "n": 2})
+    raw_retired = json.dumps({**sample_payload, "n": 3})
+    await redis.lpush(worker.processing_queue, raw_own)
+    await redis.lpush(
+        f"{BaseIngestionWorker.PROCESSING_KEY_PREFIX}:stage1-worker-1", raw_live
+    )
+    await redis.lpush(
+        f"{BaseIngestionWorker.PROCESSING_KEY_PREFIX}:stage1-worker-5", raw_retired
+    )
+
+    await worker._recover_inflight()
+
+    # The live worker's item is untouched; the retired one is re-queued.
+    assert await redis.lrange(
+        f"{BaseIngestionWorker.PROCESSING_KEY_PREFIX}:stage1-worker-1", 0, -1
+    ) == [raw_live]
+    on_input = await redis.lrange(worker.input_queue, 0, -1)
+    assert sorted(on_input) == sorted([raw_own, raw_retired])
+
+
+async def test_retired_scan_stays_off_without_count_env(
+    redis, mock_status_tracker, mock_reporting, sample_payload
+):
+    """Without a declared count env var, recovery only visits the worker's own list.
+
+    There is no safe way to tell a retired id from a live one, so the scan
+    must stay off rather than risk reclaiming in-flight work.
+    """
+    worker = ConcreteTestWorker(
+        redis=redis,
+        status_tracker=mock_status_tracker,
+        reporting=mock_reporting,
+        worker_id="stage1-worker-0",
+    )
+    assert worker.WORKER_COUNT_ENV is None
+
+    raw_retired = json.dumps({**sample_payload, "n": 1})
+    await redis.lpush(
+        f"{BaseIngestionWorker.PROCESSING_KEY_PREFIX}:stage1-worker-1", raw_retired
+    )
+
+    await worker._recover_inflight()
+
+    assert await redis.lrange(
+        f"{BaseIngestionWorker.PROCESSING_KEY_PREFIX}:stage1-worker-1", 0, -1
+    ) == [raw_retired]
+    assert await redis.llen(worker.input_queue) == 0
