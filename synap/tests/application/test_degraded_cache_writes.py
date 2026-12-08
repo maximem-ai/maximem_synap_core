@@ -8,6 +8,7 @@ graph-liveness faults were already excluded; the vector arm was the one leg
 that read less without being on the list.
 """
 
+import numpy as np
 import pytest
 
 from synap.cloud.agents.models.bundles import ContextBundle, ContextItem
@@ -15,7 +16,9 @@ from synap.cloud.application.client_api.retrieval_manager import (
     RetrievalManager,
     record_retrieval_fault,
     _RETRIEVAL_FAULTS,
+    _VECTOR_SEARCH_FAULT,
 )
+from synap.cloud.shared.scope import ScopeHierarchy
 
 
 class _FakeCache:
@@ -97,3 +100,42 @@ async def test_an_informational_fault_does_not_block_the_cache():
         _RETRIEVAL_FAULTS.reset(token)
 
     assert mgr.cache.writes == ["cache-key"]
+
+
+class _RaisingVectorStore:
+    """A vector store whose batch_search fails on every call."""
+
+    async def batch_search(self, **kwargs):
+        raise RuntimeError("chroma is down")
+
+    async def search(self, **kwargs):
+        raise RuntimeError("chroma is down")
+
+
+@pytest.mark.asyncio
+async def test_a_raising_batch_search_is_not_cached():
+    """Drive _direct_similarity_search with a vector store whose
+    batch_search raises: every vector arm read less, the fault must be
+    recorded under the shared prefix, and the resulting bundle must not
+    reach the cache."""
+    mgr = RetrievalManager.__new__(RetrievalManager)
+    mgr.cache = _FakeCache()
+    mgr.vector = _RaisingVectorStore()
+    scope = ScopeHierarchy(instance_id="inst-1", client_id="cli-1", user_id="user-1")
+    queries = ["user preferences"]
+    vectors = [np.array([0.1] * 8, dtype=np.float32)]
+
+    token = _RETRIEVAL_FAULTS.set([])
+    try:
+        items = await mgr._direct_similarity_search(
+            scope, queries, vectors, ["facts"], top_k=5
+        )
+        assert items == []
+        faults = _RETRIEVAL_FAULTS.get()
+        assert any(f.startswith(_VECTOR_SEARCH_FAULT) for f in faults), faults
+
+        await mgr._cache_result("cache-key", _bundle_with_items())
+    finally:
+        _RETRIEVAL_FAULTS.reset(token)
+
+    assert mgr.cache.writes == []
