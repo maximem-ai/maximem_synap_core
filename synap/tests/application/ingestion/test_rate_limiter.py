@@ -1,5 +1,6 @@
 """Tests for RateLimiter."""
 
+import asyncio
 from datetime import datetime
 from uuid import uuid4
 
@@ -154,6 +155,88 @@ class TestRateLimiter:
         assert not result.allowed
         assert result.remaining_day == 2
         assert result.retry_after is not None
+
+    @pytest.mark.asyncio
+    async def test_concurrent_batches_never_overshoot_the_minute_limit(
+        self, rate_limiter, redis
+    ):
+        """Concurrent batches cannot all spend against the same stale counts.
+
+        The check and the spend used to be separate operations, so batches
+        arriving together all read the same counts, all passed the check and
+        all incremented — the counter overshot the limit by up to every
+        concurrent batch's size. Against a 10/minute limit, ten concurrent
+        batches of 3 must admit at most 3 batches (9 slots), never all ten
+        (30 slots)."""
+        client_id = uuid4()
+        results = await asyncio.gather(
+            *(rate_limiter.check_batch(client_id, count=3) for _ in range(10))
+        )
+
+        allowed = [r for r in results if r.allowed]
+        assert 0 < len(allowed) <= 3
+
+        minute_key = (
+            f"ratelimit:{client_id}:minute:"
+            f"{datetime.utcnow().strftime('%Y%m%d%H%M')}"
+        )
+        spent = int(await redis.get(minute_key) or 0)
+        assert spent == len(allowed) * 3
+        assert spent <= 10
+
+    @pytest.mark.asyncio
+    async def test_concurrent_batches_never_overshoot_the_day_limit(
+        self, redis
+    ):
+        """Same atomicity guarantee on the daily counter."""
+        rate_limiter = RateLimiter(
+            redis=redis, requests_per_minute=1000, requests_per_day=10,
+        )
+        client_id = uuid4()
+
+        results = await asyncio.gather(
+            *(rate_limiter.check_batch(client_id, count=4) for _ in range(8))
+        )
+
+        allowed = [r for r in results if r.allowed]
+        assert 0 < len(allowed) <= 2
+
+        day_key = (
+            f"ratelimit:{client_id}:day:"
+            f"{datetime.utcnow().strftime('%Y%m%d')}"
+        )
+        spent = int(await redis.get(day_key) or 0)
+        assert spent == len(allowed) * 4
+        assert spent <= 10
+
+    @pytest.mark.asyncio
+    async def test_batch_retry_after_conflict_spends_fresh_counts(
+        self, rate_limiter, redis
+    ):
+        """A batch whose first transaction is aborted by a concurrent spend
+        retries against the fresh counts instead of spending twice."""
+        client_id = uuid4()
+
+        first, second = await asyncio.gather(
+            rate_limiter.check_batch(client_id, count=3),
+            rate_limiter.check_batch(client_id, count=3),
+        )
+
+        # Both were admitted against a 10/minute limit (3 + 3 <= 10), and
+        # the counter reflects exactly the two spends — no lost and no
+        # doubled increment from the aborted transaction.
+        assert first.allowed and second.allowed
+        minute_key = (
+            f"ratelimit:{client_id}:minute:"
+            f"{datetime.utcnow().strftime('%Y%m%d%H%M')}"
+        )
+        assert int(await redis.get(minute_key)) == 6
+
+        # A third batch of 5 would now exceed the minute limit and is paced
+        # on the true, post-both-spends counts.
+        third = await rate_limiter.check_batch(client_id, count=5)
+        assert not third.allowed
+        assert third.remaining_minute == 4
 
     @pytest.mark.asyncio
     async def test_rate_limit_per_client(self, rate_limiter):

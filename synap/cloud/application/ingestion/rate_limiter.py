@@ -117,6 +117,15 @@ class RateLimiter:
         here, or a client could send its whole day as one batch and never be
         paced (issue #24).
 
+        The check and the spend are one transaction. They used to be a bare
+        GET then INCR, so two batches arriving together both read the same
+        counts, both passed the check against the same budget and both
+        incremented — the counters overshot the limit by up to every
+        concurrent batch's size. WATCHing the two keys and spending inside
+        MULTI/EXEC makes the decision atomic: a concurrent spend on either
+        counter aborts the EXEC and the caller retries against the fresh
+        counts.
+
         Args:
             client_id: Client UUID
             count: Number of documents in batch
@@ -127,40 +136,57 @@ class RateLimiter:
         minute_key = f"ratelimit:{client_id}:minute:{self._current_minute()}"
         day_key = f"ratelimit:{client_id}:day:{self._current_day()}"
 
-        minute_count = int(await self._redis.get(minute_key) or 0)
-        day_count = int(await self._redis.get(day_key) or 0)
+        # Bounded so a pathological contention pattern cannot spin forever;
+        # a conflict is a concurrent spend landing between our WATCH and
+        # EXEC, which is rare and cheaper to retry than to serialize.
+        for _attempt in range(20):
+            pipe = self._redis.pipeline()
+            await pipe.watch(minute_key, day_key)
+            minute_count = int(await pipe.get(minute_key) or 0)
+            day_count = int(await pipe.get(day_key) or 0)
 
-        # Check minute limit
-        if minute_count + count > self._per_minute:
-            return RateLimitResult(
-                allowed=False,
-                remaining_minute=self._per_minute - minute_count,
-                remaining_day=self._per_day - day_count,
-                retry_after=60 - datetime.now(timezone.utc).second,
-            )
+            # Check minute limit
+            if minute_count + count > self._per_minute:
+                await pipe.unwatch()
+                return RateLimitResult(
+                    allowed=False,
+                    remaining_minute=self._per_minute - minute_count,
+                    remaining_day=self._per_day - day_count,
+                    retry_after=60 - datetime.now(timezone.utc).second,
+                )
 
-        # Check day limit
-        if day_count + count > self._per_day:
-            return RateLimitResult(
-                allowed=False,
-                remaining_minute=self._per_minute - minute_count,
-                remaining_day=self._per_day - day_count,
-                retry_after=self._seconds_until_midnight(),
-            )
+            # Check day limit
+            if day_count + count > self._per_day:
+                await pipe.unwatch()
+                return RateLimitResult(
+                    allowed=False,
+                    remaining_minute=self._per_minute - minute_count,
+                    remaining_day=self._per_day - day_count,
+                    retry_after=self._seconds_until_midnight(),
+                )
 
-        # Consume the batch's budget: the per-document check never runs for
-        # these documents, so no other code path increments for them.
-        pipe = self._redis.pipeline()
-        pipe.incr(minute_key, count)
-        pipe.expire(minute_key, 60)
-        pipe.incr(day_key, count)
-        pipe.expire(day_key, 86400)
-        await pipe.execute()
+            # Consume the batch's budget inside the same transaction the
+            # counts were read in: the per-document check never runs for
+            # these documents, so no other code path increments for them.
+            pipe.multi()
+            pipe.incr(minute_key, count)
+            pipe.expire(minute_key, 60)
+            pipe.incr(day_key, count)
+            pipe.expire(day_key, 86400)
+            if await pipe.execute() is not None:
+                return RateLimitResult(
+                    allowed=True,
+                    remaining_minute=self._per_minute - minute_count - count,
+                    remaining_day=self._per_day - day_count - count,
+                )
+            # EXEC returned None: another client spent from one of the two
+            # counters between our WATCH and EXEC. Retry against the fresh
+            # counts.
 
-        return RateLimitResult(
-            allowed=True,
-            remaining_minute=self._per_minute - minute_count - count,
-            remaining_day=self._per_day - day_count - count,
+        raise RuntimeError(
+            "rate limit check could not reach a consistent read after "
+            "repeated contention; refusing the batch rather than "
+            "overshooting the limit"
         )
 
     async def check_user_day(
