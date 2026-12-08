@@ -1489,6 +1489,23 @@ async def health():
                               + ", ".join(problems) + ". The first error is in the synap log.",
                 },
             )
+        # A compaction or retention worker whose task has ended does no more work, though startup
+        # logged it as started.
+        stopped = [name for name, task in (("the compaction worker", _compaction_worker_task),
+                                           ("the retention worker", _retention_worker_task))
+                   if task is not None and task.done()]
+        if stopped:
+            from fastapi.responses import JSONResponse
+
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "status": "not_ready",
+                    "edition": edition.name,
+                    "reason": "These background workers have stopped: " + ", ".join(stopped)
+                              + ". The error is in the synap log.",
+                },
+            )
     return {"status": "ok", "edition": edition.name}
 
 
