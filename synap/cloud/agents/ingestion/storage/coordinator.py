@@ -1085,6 +1085,7 @@ class StorageCoordinator:
         http_correlation_id: Optional[str] = None,
         ingestion_id: Optional[Any] = None,
         failed_actions: Optional[List] = None,
+        failed_sweeps: Optional[List] = None,
     ) -> int:
         """Execute supersession actions: deprecate old memories in RDBMS + delete from ChromaDB.
 
@@ -1115,6 +1116,12 @@ class StorageCoordinator:
         from one where some old rows are still current next to their
         replacements. Callers that pass the list should surface the failures
         (stage 4 records them in the ingest's failures).
+
+        ``failed_sweeps`` collects the actions whose pair retirement SUCCEEDED
+        but whose sibling value sweep then raised. The sweep failure is caught
+        separately so it can neither mark the action failed (the old row is
+        retired) nor vanish (the paraphrase rows may still serve the old
+        value). Callers that pass the list should surface it too.
         """
         if not actions:
             return 0
@@ -1201,14 +1208,28 @@ class StorageCoordinator:
                 #    paraphrase rows carrying the value we just retired are
                 #    still CURRENT and would be served alongside the new one
                 #    ("two emails on file"). Retire them the same way.
+                #    Its failure is caught separately: the pair retirement
+                #    above already succeeded, so a sweep error must not mark
+                #    the action failed — but it must surface (failed_sweeps),
+                #    not vanish into the per-action catch below.
                 if sibling_sweep:
-                    await self._sweep_value_siblings(
-                        action=action,
-                        scope=scope,
-                        deprecate_with_link=deprecate_with_link,
-                        http_correlation_id=http_correlation_id,
-                        ingestion_id=ingestion_id,
-                    )
+                    try:
+                        await self._sweep_value_siblings(
+                            action=action,
+                            scope=scope,
+                            deprecate_with_link=deprecate_with_link,
+                            http_correlation_id=http_correlation_id,
+                            ingestion_id=ingestion_id,
+                        )
+                    except Exception as sweep_exc:  # noqa: BLE001
+                        logger.error(
+                            "Knowledge-update: sibling value sweep failed "
+                            "old_id=%s new_id=%s error=%s",
+                            action.old_memory_id, action.new_memory_id,
+                            sweep_exc, exc_info=True,
+                        )
+                        if failed_sweeps is not None:
+                            failed_sweeps.append(action)
 
             except Exception as e:
                 logger.error(

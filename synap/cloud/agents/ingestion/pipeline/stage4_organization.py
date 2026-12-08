@@ -654,6 +654,9 @@ class Stage4Organizer:
         # over-deleted by 5-14x with no equivalent in any comparable system.
         skipped_new_memory_ids: set[str] = set()
         pending_supersessions: list = []
+        # Defined outside the KU block so the deferred-retirement gate below
+        # can read it even when the detection block failed partway through.
+        merged_records: List[Dict] = []
         if (
             self._knowledge_update_detector is not None
             and memories_to_persist
@@ -687,8 +690,18 @@ class Stage4Organizer:
                     # failure the old memories keep serving and the next
                     # successful ingest of the same content re-detects and
                     # retires them then.
+                    #
+                    # Durability of the deferred decision (deliberate): the
+                    # pending retirements live only in this process's memory —
+                    # there is no persistent queue. If the process dies between
+                    # detection and retirement, the decision is lost, but the
+                    # state it would have fixed is intact: old and new rows are
+                    # both still current, so the next ingest of the same
+                    # content re-runs detection and re-queues the retirement.
+                    # A durable queue would add a failure mode (a queued
+                    # retirement whose replacement never lands) for a window
+                    # the re-detection already covers.
                     pending_supersessions = ku_result.supersessions
-                    superseded_count = 0
                     skipped_count = await self._storage.execute_skips(
                         actions=ku_result.skips,
                         scope=scope,
@@ -903,8 +916,8 @@ class Stage4Organizer:
                             ingestion_id=ingestion_id,
                         )
                     logger.info(
-                        "Stage 4: Knowledge-update complete superseded=%d skipped=%d enriched=%d merged=%d deleted=%d subject_grouped=%d",
-                        superseded_count, skipped_count, enriched_count, merged_count, deleted_count, subject_count,
+                        "Stage 4: Knowledge-update complete deferred_supersessions=%d skipped=%d enriched=%d merged=%d deleted=%d subject_grouped=%d",
+                        len(pending_supersessions), skipped_count, enriched_count, merged_count, deleted_count, subject_count,
                     )
             except LLMTimeoutError:
                 # The classification model did not answer in time. Saving the
@@ -1086,39 +1099,87 @@ class Stage4Organizer:
                     f"failed ({len(pending_supersessions)} old memory(ies) kept)"
                 )
             else:
-                failed_supersessions: list = []
-                try:
-                    superseded_count = await self._storage.execute_supersessions(
-                        actions=pending_supersessions,
-                        scope=scope,
-                        http_correlation_id=http_correlation_id,
-                        ingestion_id=ingestion_id,
-                        failed_actions=failed_supersessions,
-                    )
-                except Exception as e:  # noqa: BLE001 — never fail a persist
-                    logger.error(
-                        "Knowledge-update: deferred supersession failed (non-fatal): %s",
-                        e, exc_info=True,
-                    )
-                    failures.append(f"knowledge_update supersession: {e}")
-                else:
-                    # The coordinator's per-action catch keeps the batch going,
-                    # which used to hide a partial retirement from this
-                    # handler: the ingest reported completion while the old
-                    # fact and its replacement were both still current.
-                    # Record each failed action so the ingest reports the
-                    # incompleteness.
-                    for action in failed_supersessions:
+                # Gate per action, not per batch: a batch-level success can
+                # still have skipped individual memories, and merged memories
+                # land through execute_merges rather than the memory-vector
+                # batch. An old memory may retire only when its replacement
+                # actually has a vector on disk — or IS a merged record the
+                # merge leg persisted.
+                vectorized_ids = set(vector_result.vector_ids) | {
+                    str(m["memory_id"]) for m in merged_records
+                }
+                driveable = []
+                for action in pending_supersessions:
+                    if str(action.new_memory_id) in vectorized_ids:
+                        driveable.append(action)
+                    else:
                         logger.error(
-                            "Knowledge-update: supersession action failed; old memory "
-                            "%s kept serving next to its replacement %s",
-                            action.old_memory_id, action.new_memory_id,
+                            "Knowledge-update: replacement memory %s has no "
+                            "vector on disk; keeping old memory %s serving "
+                            "instead of retiring it",
+                            action.new_memory_id, action.old_memory_id,
                         )
                         failures.append(
-                            f"knowledge_update supersession: old memory "
-                            f"{action.old_memory_id} not retired (replacement "
-                            f"{action.new_memory_id}); both may be current"
+                            f"knowledge_update: supersession deferred, replacement "
+                            f"{action.new_memory_id} has no persisted vector "
+                            f"(old memory {action.old_memory_id} kept)"
                         )
+                if driveable:
+                    failed_supersessions: list = []
+                    failed_sweeps: list = []
+                    superseded_count = 0
+                    try:
+                        superseded_count = await self._storage.execute_supersessions(
+                            actions=driveable,
+                            scope=scope,
+                            http_correlation_id=http_correlation_id,
+                            ingestion_id=ingestion_id,
+                            failed_actions=failed_supersessions,
+                            failed_sweeps=failed_sweeps,
+                        )
+                    except Exception as e:  # noqa: BLE001 — never fail a persist
+                        logger.error(
+                            "Knowledge-update: deferred supersession failed (non-fatal): %s",
+                            e, exc_info=True,
+                        )
+                        failures.append(f"knowledge_update supersession: {e}")
+                    else:
+                        # The coordinator's per-action catch keeps the batch going,
+                        # which used to hide a partial retirement from this
+                        # handler: the ingest reported completion while the old
+                        # fact and its replacement were both still current.
+                        # Record each failed action so the ingest reports the
+                        # incompleteness.
+                        for action in failed_supersessions:
+                            logger.error(
+                                "Knowledge-update: supersession action failed; old memory "
+                                "%s kept serving next to its replacement %s",
+                                action.old_memory_id, action.new_memory_id,
+                            )
+                            failures.append(
+                                f"knowledge_update supersession: old memory "
+                                f"{action.old_memory_id} not retired (replacement "
+                                f"{action.new_memory_id}); both may be current"
+                            )
+                        # A failed sibling sweep is a different incompleteness:
+                        # the pair retired fine, but the paraphrase rows may
+                        # still serve the old value next to the new one.
+                        for action in failed_sweeps:
+                            logger.error(
+                                "Knowledge-update: sibling value sweep failed for "
+                                "retired memory %s; rows carrying the old value may "
+                                "still be served next to %s",
+                                action.old_memory_id, action.new_memory_id,
+                            )
+                            failures.append(
+                                f"knowledge_update supersession sibling sweep: old "
+                                f"memory {action.old_memory_id} retired but rows "
+                                f"carrying the old value may still be served"
+                            )
+                    logger.info(
+                        "Knowledge-update: deferred retirement complete superseded=%d of %d",
+                        superseded_count, len(driveable),
+                    )
 
         # Graph lifecycle: KU retired memories above, before this document's
         # graph write existed. Now that it does, release their graph support.

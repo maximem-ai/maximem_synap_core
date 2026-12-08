@@ -258,7 +258,11 @@ def _organizer(monkeypatch, supersessions):
         return SimpleNamespace(entity_ids=[], relationship_ids=[])
 
     async def _vector_ok(**kw):
-        return SimpleNamespace(vector_ids=[str(uuid4())])
+        # The per-action gate retires an old row only when ITS replacement has
+        # a vector, so the mocked leg vectorizes exactly the replacements.
+        return SimpleNamespace(
+            vector_ids=[a.new_memory_id for a in supersessions]
+        )
 
     def _empty(**fields):
         async def _leg(**kw):
