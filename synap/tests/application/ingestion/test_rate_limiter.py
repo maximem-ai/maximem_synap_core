@@ -6,6 +6,7 @@ from uuid import uuid4
 
 import pytest
 import fakeredis.aioredis
+from redis.exceptions import WatchError
 
 from synap.cloud.application.ingestion.rate_limiter import RateLimiter, RateLimitResult
 
@@ -237,6 +238,115 @@ class TestRateLimiter:
         third = await rate_limiter.check_batch(client_id, count=5)
         assert not third.allowed
         assert third.remaining_minute == 4
+
+    @pytest.mark.asyncio
+    async def test_oversize_batch_is_refused_deterministically(
+        self, rate_limiter, redis
+    ):
+        """A batch larger than the whole per-minute budget can never fit in
+        any window, so it is refused up front instead of spinning the
+        transaction loop — the client must split it."""
+        client_id = uuid4()
+
+        result = await rate_limiter.check_batch(client_id, count=150)
+        assert not result.allowed
+        assert result.retry_after is not None
+
+        # The refusal spent nothing.
+        minute_key = (
+            f"ratelimit:{client_id}:minute:"
+            f"{datetime.utcnow().strftime('%Y%m%d%H%M')}"
+        )
+        assert int(await redis.get(minute_key) or 0) == 0
+
+    @pytest.mark.asyncio
+    async def test_watch_conflict_retries_and_spends_once(self, redis):
+        """A WATCH conflict (redis raises WatchError on the aborted EXEC)
+        is caught and retried: the batch is admitted on the second attempt
+        and its budget is spent exactly once."""
+        class _ConflictOnce:
+            """First pipeline's EXEC aborts, later pipelines pass through."""
+
+            def __init__(self, inner):
+                self._inner = inner
+                self._conflicted = False
+
+            def pipeline(self):
+                pipe = self._inner.pipeline()
+                if not self._conflicted:
+                    self._conflicted = True
+
+                    async def _abort(*args, **kwargs):
+                        raise WatchError("watch keys changed")
+
+                    pipe.execute = _abort
+                return pipe
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+        rate_limiter = RateLimiter(
+            redis=_ConflictOnce(redis),
+            requests_per_minute=10,
+            requests_per_day=100,
+        )
+        client_id = uuid4()
+
+        result = await rate_limiter.check_batch(client_id, count=3)
+        assert result.allowed
+
+        minute_key = (
+            f"ratelimit:{client_id}:minute:"
+            f"{datetime.utcnow().strftime('%Y%m%d%H%M')}"
+        )
+        day_key = (
+            f"ratelimit:{client_id}:day:"
+            f"{datetime.utcnow().strftime('%Y%m%d')}"
+        )
+        # The aborted transaction spent nothing; the retry spent exactly once.
+        assert int(await redis.get(minute_key)) == 3
+        assert int(await redis.get(day_key)) == 3
+
+    @pytest.mark.asyncio
+    async def test_persistent_conflict_denies_instead_of_raising(self, redis):
+        """When contention never resolves, the caller gets the same denied
+        shape as any other rejection (mapped to a 429 upstream), not a bare
+        exception."""
+        class _ConflictAlways:
+            """Every pipeline's EXEC aborts."""
+
+            def __init__(self, inner):
+                self._inner = inner
+
+            def pipeline(self):
+                pipe = self._inner.pipeline()
+
+                async def _abort(*args, **kwargs):
+                    raise WatchError("watch keys changed")
+
+                pipe.execute = _abort
+                return pipe
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+        rate_limiter = RateLimiter(
+            redis=_ConflictAlways(redis),
+            requests_per_minute=10,
+            requests_per_day=100,
+        )
+        client_id = uuid4()
+
+        result = await rate_limiter.check_batch(client_id, count=3)
+        assert not result.allowed
+        assert result.retry_after is not None
+
+        # Nothing was spent by any of the aborted attempts.
+        minute_key = (
+            f"ratelimit:{client_id}:minute:"
+            f"{datetime.utcnow().strftime('%Y%m%d%H%M')}"
+        )
+        assert int(await redis.get(minute_key) or 0) == 0
 
     @pytest.mark.asyncio
     async def test_rate_limit_per_client(self, rate_limiter):

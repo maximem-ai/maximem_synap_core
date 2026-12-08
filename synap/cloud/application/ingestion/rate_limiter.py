@@ -6,6 +6,7 @@ from typing import Optional
 from uuid import UUID
 
 from redis.asyncio import Redis
+from redis.exceptions import WatchError
 
 
 @dataclass
@@ -123,8 +124,18 @@ class RateLimiter:
         incremented — the counters overshot the limit by up to every
         concurrent batch's size. WATCHing the two keys and spending inside
         MULTI/EXEC makes the decision atomic: a concurrent spend on either
-        counter aborts the EXEC and the caller retries against the fresh
-        counts.
+        counter aborts the EXEC — redis surfaces that as WatchError — and
+        the caller retries against the fresh counts.
+
+        A batch larger than the whole per-minute budget can never fit in
+        any window, so it is refused deterministically without entering
+        the transaction loop: no amount of retrying helps, and the client
+        must split the batch.
+
+        The pipeline runs inside an async-with block, so the watched
+        connection is released on every exit path — the denials, a
+        WatchError and success alike — instead of leaking one pipeline
+        (and its connection) per denied or conflicted batch.
 
         Args:
             client_id: Client UUID
@@ -136,57 +147,75 @@ class RateLimiter:
         minute_key = f"ratelimit:{client_id}:minute:{self._current_minute()}"
         day_key = f"ratelimit:{client_id}:day:{self._current_day()}"
 
+        # An oversize batch can never fit: refuse it up front, deterministically.
+        if count > self._per_minute:
+            day_count = int(await self._redis.get(day_key) or 0)
+            return RateLimitResult(
+                allowed=False,
+                remaining_minute=0,
+                remaining_day=max(0, self._per_day - day_count),
+                retry_after=60 - datetime.now(timezone.utc).second,
+            )
+
         # Bounded so a pathological contention pattern cannot spin forever;
         # a conflict is a concurrent spend landing between our WATCH and
         # EXEC, which is rare and cheaper to retry than to serialize.
         for _attempt in range(20):
-            pipe = self._redis.pipeline()
-            await pipe.watch(minute_key, day_key)
-            minute_count = int(await pipe.get(minute_key) or 0)
-            day_count = int(await pipe.get(day_key) or 0)
+            try:
+                async with self._redis.pipeline() as pipe:
+                    await pipe.watch(minute_key, day_key)
+                    minute_count = int(await pipe.get(minute_key) or 0)
+                    day_count = int(await pipe.get(day_key) or 0)
 
-            # Check minute limit
-            if minute_count + count > self._per_minute:
-                await pipe.unwatch()
-                return RateLimitResult(
-                    allowed=False,
-                    remaining_minute=self._per_minute - minute_count,
-                    remaining_day=self._per_day - day_count,
-                    retry_after=60 - datetime.now(timezone.utc).second,
-                )
+                    # Check minute limit
+                    if minute_count + count > self._per_minute:
+                        return RateLimitResult(
+                            allowed=False,
+                            remaining_minute=self._per_minute - minute_count,
+                            remaining_day=self._per_day - day_count,
+                            retry_after=60 - datetime.now(timezone.utc).second,
+                        )
 
-            # Check day limit
-            if day_count + count > self._per_day:
-                await pipe.unwatch()
-                return RateLimitResult(
-                    allowed=False,
-                    remaining_minute=self._per_minute - minute_count,
-                    remaining_day=self._per_day - day_count,
-                    retry_after=self._seconds_until_midnight(),
-                )
+                    # Check day limit
+                    if day_count + count > self._per_day:
+                        return RateLimitResult(
+                            allowed=False,
+                            remaining_minute=self._per_minute - minute_count,
+                            remaining_day=self._per_day - day_count,
+                            retry_after=self._seconds_until_midnight(),
+                        )
 
-            # Consume the batch's budget inside the same transaction the
-            # counts were read in: the per-document check never runs for
-            # these documents, so no other code path increments for them.
-            pipe.multi()
-            pipe.incr(minute_key, count)
-            pipe.expire(minute_key, 60)
-            pipe.incr(day_key, count)
-            pipe.expire(day_key, 86400)
-            if await pipe.execute() is not None:
-                return RateLimitResult(
-                    allowed=True,
-                    remaining_minute=self._per_minute - minute_count - count,
-                    remaining_day=self._per_day - day_count - count,
-                )
-            # EXEC returned None: another client spent from one of the two
-            # counters between our WATCH and EXEC. Retry against the fresh
-            # counts.
+                    # Consume the batch's budget inside the same transaction the
+                    # counts were read in: the per-document check never runs for
+                    # these documents, so no other code path increments for them.
+                    pipe.multi()
+                    pipe.incr(minute_key, count)
+                    pipe.expire(minute_key, 60)
+                    pipe.incr(day_key, count)
+                    pipe.expire(day_key, 86400)
+                    await pipe.execute()
+                    return RateLimitResult(
+                        allowed=True,
+                        remaining_minute=self._per_minute - minute_count - count,
+                        remaining_day=self._per_day - day_count - count,
+                    )
+            except WatchError:
+                # EXEC aborted: another client spent from one of the two
+                # counters between our WATCH and EXEC. redis-py raises
+                # WatchError instead of returning None from execute(). The
+                # async-with block has already reset the pipeline; retry
+                # against the fresh counts.
+                continue
 
-        raise RuntimeError(
-            "rate limit check could not reach a consistent read after "
-            "repeated contention; refusing the batch rather than "
-            "overshooting the limit"
+        # Contention never resolved within the bound. Refuse the batch with
+        # the same denied shape every other rejection uses, so the caller
+        # answers with a proper 429 (retry shortly) instead of an unhandled
+        # error — refusing is always safe, overshooting the limit is not.
+        return RateLimitResult(
+            allowed=False,
+            remaining_minute=0,
+            remaining_day=0,
+            retry_after=1,
         )
 
     async def check_user_day(
