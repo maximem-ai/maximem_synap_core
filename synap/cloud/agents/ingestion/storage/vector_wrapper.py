@@ -1045,17 +1045,22 @@ class AsyncVectorWrapper:
         per round (the in-memory fallback matcher skips `$` operators, and
         an ignored filter here would widen the delete set to the writer's
         rows for every document), stale rows removed, then a fresh fetch,
-        until a round retires nothing or the page comes back short. This
-        bounds the work per write instead of the old single capped fetch
+        until a round retires nothing, the page comes back short, or the
+        per-document round bound is hit. This bounds the work per write
+        instead of the old single capped fetch
         that could never clear more rows than one page holds. Running after
         the upsert keeps cleanup best-effort — the new rows are already
         written, so a failed pass leaves a duplicate, not a loss.
         """
         writer_id = _chunk_scope_key(scope) or CUSTOMER_SCOPE_SENTINEL
         removed = 0
+        # A delete that silently no-ops would otherwise turn the paging loop
+        # below into a spin; bound the rounds per document. A healthy store
+        # converges in (stale rows / page size) + 1 rounds, far under this.
+        max_paging_rounds = 100
         try:
             for doc_id in source_doc_ids:
-                while True:
+                for _ in range(max_paging_rounds):
                     found = await _run_chroma(
                         self._provider.get_all,
                         namespace,
