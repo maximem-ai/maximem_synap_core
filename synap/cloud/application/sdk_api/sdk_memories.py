@@ -1048,6 +1048,20 @@ async def batch_create_memories(
         count=len(request.documents),
     )
     if not batch_rate.allowed:
+        log_rate_limited(auth, key_id=str(auth.credential_id),
+                         limit="ingestion", client_id=str(auth.client_id))
+        if batch_rate.oversize:
+            # A batch larger than the whole per-minute budget can never fit
+            # any window, so a 429 + Retry-After would send an SDK that
+            # retries on 429 into an infinite loop. Answer 413 with the
+            # limit in the detail: the client must split the batch.
+            raise HTTPException(
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                detail=(
+                    f"Batch too large: max {ingestion_manager._rate_limiter._per_minute} "
+                    f"per request, received {len(request.documents)}, split the batch"
+                ),
+            )
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail=(

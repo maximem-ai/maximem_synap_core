@@ -16,6 +16,11 @@ class RateLimitResult:
     remaining_minute: int
     remaining_day: int
     retry_after: Optional[int] = None  # Seconds
+    # True when the request can never fit the limit in any window (an
+    # oversize batch). The caller must not answer it with a retryable 429:
+    # no amount of waiting helps, and an SDK that retries on 429 would loop
+    # forever. The route answers 413 with the limit in the detail instead.
+    oversize: bool = False
 
 
 #: Named so callers can reason about the ceiling instead of rediscovering it
@@ -148,13 +153,15 @@ class RateLimiter:
         day_key = f"ratelimit:{client_id}:day:{self._current_day()}"
 
         # An oversize batch can never fit: refuse it up front, deterministically.
+        # retry_after stays None on purpose — no window would ever admit this
+        # batch, so a retry hint would only invite an infinite retry loop.
         if count > self._per_minute:
             day_count = int(await self._redis.get(day_key) or 0)
             return RateLimitResult(
                 allowed=False,
                 remaining_minute=0,
                 remaining_day=max(0, self._per_day - day_count),
-                retry_after=60 - datetime.now(timezone.utc).second,
+                oversize=True,
             )
 
         # Bounded so a pathological contention pattern cannot spin forever;

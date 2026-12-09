@@ -104,7 +104,10 @@ class TestRateLimiter:
 
         result = await rate_limiter.check_batch(client_id, count=150)
         assert not result.allowed
-        assert result.retry_after is not None
+        # An oversize batch can never fit any window, so there is no retry
+        # hint: the route answers 413 instead of a retryable 429.
+        assert result.oversize
+        assert result.retry_after is None
 
     @pytest.mark.asyncio
     async def test_check_batch_consumes_minute_and_day_counters(self, rate_limiter, redis):
@@ -250,7 +253,8 @@ class TestRateLimiter:
 
         result = await rate_limiter.check_batch(client_id, count=150)
         assert not result.allowed
-        assert result.retry_after is not None
+        assert result.oversize
+        assert result.retry_after is None
 
         # The refusal spent nothing.
         minute_key = (
