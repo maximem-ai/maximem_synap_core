@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from synap.cloud.application.conversation.tracker import ConversationTracker
+from synap.cloud.application.conversation.tracker import ConversationOwnershipError, ConversationTracker
 from synap.cloud.shared.cache_keys import CacheKeyGenerator
 
 
@@ -33,8 +33,11 @@ def mock_session():
     session = AsyncMock()
     session.execute = AsyncMock()
     # A result is read synchronously. `ensure_conversation` asks whether its
-    # upsert created the row; None is the "it did not" answer.
+    # upsert created the row; None is the "it did not" answer. When the row
+    # is None the tracker reads the owner back before committing; a None
+    # scalar() is the "stored row names no user" answer, which passes.
     session.execute.return_value.first = MagicMock(return_value=None)
+    session.execute.return_value.scalar = MagicMock(return_value=None)
     session.commit = AsyncMock()
     session.rollback = AsyncMock()
     return session
@@ -85,7 +88,10 @@ class TestEnsureConversation:
             )
 
         assert result == CONV_UUID
-        mock_session.execute.assert_called_once()
+        # The upsert, then the ownership read-back the mock's empty row
+        # triggers (a real INSERT or firing UPDATE returns a row and the
+        # read-back never runs).
+        assert mock_session.execute.call_count == 2
         mock_session.commit.assert_called_once()
 
         # The insert used to end `ON CONFLICT DO NOTHING`. It cannot any more:
@@ -95,7 +101,7 @@ class TestEnsureConversation:
         # one-way, it only ever fills a NULL, so a second turn arriving with a
         # different path can never move a conversation out from under the
         # rung it was already filed at.
-        call_args = mock_session.execute.call_args
+        call_args = mock_session.execute.call_args_list[0]
         sql_text = str(call_args[0][0])
         assert "ON CONFLICT" in sql_text
         assert "DO UPDATE" in sql_text
@@ -123,7 +129,9 @@ class TestEnsureConversation:
                 customer_id=None,
             )
 
-        call_args = mock_session.execute.call_args
+        # The upsert is the first call; the read-back (if the mock's empty
+        # row triggers it) carries no bind params of its own.
+        call_args = mock_session.execute.call_args_list[0]
         params = call_args[0][1]
         assert params["conversation_id"] == CONV_UUID
         assert params["instance_id"] == "inst-xyz"
@@ -719,8 +727,9 @@ class TestRecordTranscript:
             and "DO NOTHING" not in s
             for s in conv_inserts
         )
-        # ensure_conversation + ensure_session + 2 message inserts + finalize
-        assert mock_session.execute.call_count == 5
+        # ensure_conversation (upsert + ownership read-back) + ensure_session
+        # + 2 message inserts + finalize
+        assert mock_session.execute.call_count == 6
 
     @pytest.mark.asyncio
     async def test_turn_without_timestamp_defaults_to_server_now(
@@ -1268,7 +1277,11 @@ class TestFetchWriteFetch:
             ),
         ]
 
-        async def _load_raw(conversation_id, after_timestamp=None):
+        # The read now forwards the caller's identity (user_id and the
+        # external-form customer_id) for the storage's owner check; the fake
+        # source is keyed by conversation id alone and accepts them.
+        async def _load_raw(conversation_id, after_timestamp=None,
+                            user_id=None, customer_id=None):
             return list(source_messages)
 
         compaction_storage = MagicMock()
@@ -1345,3 +1358,247 @@ class TestFetchWriteFetch:
         assert [t["content"] for t in ctx_after.recent_turns] == [
             "first turn", "second turn",
         ]
+
+
+# -----------------------------------------------------------------------
+# ensure_conversation — ownership (issue #10)
+# -----------------------------------------------------------------------
+
+class TestEnsureConversationOwnership:
+    """The conversation table is keyed by conversation_id alone; the write
+    side must never append a second user's turns to the first user's row."""
+
+    @pytest.mark.asyncio
+    async def test_foreign_owner_write_is_refused(
+        self, tracker, mock_session_factory, mock_session
+    ):
+        """The conflict update did not fire and the stored row names another
+        user: the turn is refused, not appended."""
+        # First execute: the upsert, whose RETURNING read comes back None
+        # (the conflict update did not fire). Second execute: the owner
+        # read-back, which returns the stored (user_id, customer_id) row.
+        upsert_result = MagicMock()
+        upsert_result.first = MagicMock(return_value=None)
+        readback_result = MagicMock()
+        readback_result.first = MagicMock(
+            return_value=("someone-else", "cust-1")
+        )
+        mock_session.execute = AsyncMock(
+            side_effect=[upsert_result, readback_result]
+        )
+
+        with patch(
+            "synap.cloud.application.conversation.tracker.get_session_factory",
+            return_value=mock_session_factory,
+        ):
+            with pytest.raises(ConversationOwnershipError):
+                await tracker.ensure_conversation(
+                    conversation_id=CONV_UUID,
+                    instance_id="inst-1",
+                    user_id="user-1",
+                    customer_id="cust-1",
+                )
+
+        mock_session.commit.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_foreign_customer_write_is_refused(
+        self, tracker, mock_session_factory, mock_session
+    ):
+        """Same user, different customer: the write is refused too — the
+        ownership check compares both identity columns."""
+        upsert_result = MagicMock()
+        upsert_result.first = MagicMock(return_value=None)
+        readback_result = MagicMock()
+        readback_result.first = MagicMock(
+            return_value=("user-1", "another-cust")
+        )
+        mock_session.execute = AsyncMock(
+            side_effect=[upsert_result, readback_result]
+        )
+
+        with patch(
+            "synap.cloud.application.conversation.tracker.get_session_factory",
+            return_value=mock_session_factory,
+        ):
+            with pytest.raises(ConversationOwnershipError):
+                await tracker.ensure_conversation(
+                    conversation_id=CONV_UUID,
+                    instance_id="inst-1",
+                    user_id="user-1",
+                    customer_id="cust-1",
+                )
+
+        mock_session.commit.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_blank_stored_owner_is_claimed(
+        self, tracker, mock_session_factory, mock_session
+    ):
+        """A row written before identity was recorded keeps working: the next
+        message claims it instead of failing."""
+        mock_session.execute.return_value.scalar = MagicMock(return_value=None)
+
+        with patch(
+            "synap.cloud.application.conversation.tracker.get_session_factory",
+            return_value=mock_session_factory,
+        ):
+            result = await tracker.ensure_conversation(
+                conversation_id=CONV_UUID,
+                instance_id="inst-1",
+                user_id="user-1",
+                customer_id="cust-1",
+            )
+
+        assert result == CONV_UUID
+        mock_session.commit.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_matching_owner_passes(
+        self, tracker, mock_session_factory, mock_session
+    ):
+        mock_session.execute.return_value.scalar = MagicMock(return_value="user-1")
+
+        with patch(
+            "synap.cloud.application.conversation.tracker.get_session_factory",
+            return_value=mock_session_factory,
+        ):
+            result = await tracker.ensure_conversation(
+                conversation_id=CONV_UUID,
+                instance_id="inst-1",
+                user_id="user-1",
+                customer_id="cust-1",
+            )
+
+        assert result == CONV_UUID
+        mock_session.commit.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_blank_user_id_is_refused_before_anything_is_written(
+        self, tracker, mock_session_factory, mock_session
+    ):
+        """A blank caller user_id is refused before anything is written.
+
+        The ownership gates compare the caller's id against the stored row,
+        and a blank caller id would either claim a legacy row or slip past
+        the comparison. The routes validate first; this guard is the
+        backstop for the write paths that do not (the gRPC-streamed entry
+        among them). It used to be waved through, which
+        test_caller_without_user_id_is_never_refused asserted."""
+        with patch(
+            "synap.cloud.application.conversation.tracker.get_session_factory",
+            return_value=mock_session_factory,
+        ):
+            for blank in (None, "", "   "):
+                with pytest.raises(ValueError):
+                    await tracker.ensure_conversation(
+                        conversation_id=CONV_UUID,
+                        instance_id="inst-1",
+                        user_id=blank,
+                        customer_id="cust-1",
+                    )
+
+        mock_session.commit.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_null_scope_path_row_with_foreign_customer_is_refused(
+        self, tracker, mock_session_factory, mock_session
+    ):
+        """A row with a NULL scope_path satisfies the second WHERE arm on
+        the blank path alone, so the conflict update fires and the upsert
+        returns a row. The ownership comparison used to run only when no row
+        came back, so such a row skipped the customer check entirely: a
+        caller who matched on user_id but named a different customer kept
+        writing to it."""
+        upsert_result = MagicMock()
+        # The update fired (not an insert); the comparison used to stop here.
+        upsert_result.first = MagicMock(return_value=False)
+        readback_result = MagicMock()
+        readback_result.first = MagicMock(
+            return_value=("user-1", "cust-OTHER")
+        )
+        mock_session.execute = AsyncMock(
+            side_effect=[upsert_result, readback_result]
+        )
+
+        with patch(
+            "synap.cloud.application.conversation.tracker.get_session_factory",
+            return_value=mock_session_factory,
+        ):
+            with pytest.raises(ConversationOwnershipError):
+                await tracker.ensure_conversation(
+                    conversation_id=CONV_UUID,
+                    instance_id="inst-1",
+                    user_id="user-1",
+                    customer_id="cust-1",
+                )
+
+        mock_session.commit.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_scope_path_override_is_one_way(
+        self, tracker, mock_session_factory, mock_session
+    ):
+        """The scope_path override never moves a conversation out from under
+        the rung it was filed at: the SET fills a NULL stored path from the
+        turn and keeps an existing one against whatever later turns send."""
+        mock_session.execute.return_value.first = MagicMock(return_value=None)
+
+        with patch(
+            "synap.cloud.application.conversation.tracker.get_session_factory",
+            return_value=mock_session_factory,
+        ):
+            await tracker.ensure_conversation(
+                conversation_id=CONV_UUID,
+                instance_id="inst-1",
+                user_id="user-1",
+                customer_id="cust-1",
+                scope_path={"tenant": "acme", "practice": "high_street"},
+            )
+
+        sql_text = str(mock_session.execute.call_args_list[0][0][0])
+        # Fill when blank, never overwrite: the stored path wins whenever it
+        # is set, so a second turn naming a different rung cannot move the
+        # conversation (and the memories extracted from it) elsewhere.
+        assert (
+            "SET scope_path = COALESCE(conversation.scope_path, "
+            "EXCLUDED.scope_path)"
+        ) in sql_text
+        assert "SET scope_path = EXCLUDED.scope_path" not in sql_text
+
+    @pytest.mark.asyncio
+    async def test_legacy_row_with_path_and_customer_is_claimable(
+        self, tracker, mock_session_factory, mock_session
+    ):
+        """A legacy row that already carries a scope path and a customer_id
+        but a blank user_id must still be claimable.
+
+        The second AND of the upsert's WHERE decides whether anything needs
+        filling. Before the blank-user_id condition was added there, such a
+        row satisfied neither condition (its path and customer_id are both
+        set), so the update never fired, the row was never claimed, and the
+        read-back accepted its blank owner forever."""
+        mock_session.execute.return_value.scalar = MagicMock(return_value=None)
+
+        with patch(
+            "synap.cloud.application.conversation.tracker.get_session_factory",
+            return_value=mock_session_factory,
+        ):
+            result = await tracker.ensure_conversation(
+                conversation_id=CONV_UUID,
+                instance_id="inst-1",
+                user_id="user-1",
+                customer_id="cust-1",
+            )
+
+        assert result == CONV_UUID
+        mock_session.commit.assert_called_once()
+
+        # The claim condition lives in the SECOND AND block — the one guarded
+        # by the scope path — not only in the first (identity-comparison)
+        # block, where the same COALESCE already appeared.
+        sql_text = str(mock_session.execute.call_args_list[0][0][0])
+        second_and = sql_text.split(
+            "AND (conversation.scope_path IS NULL", 1
+        )[1]
+        assert "OR COALESCE(conversation.user_id, '') = ''" in second_and

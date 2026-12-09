@@ -27,11 +27,23 @@ ROW = (6, "inst-1", "user-1", "cust-1", "cli-1", None, None)
 
 
 def _factory(first):
-    """A session factory whose every query returns *first* from .first()."""
-    result = MagicMock()
-    result.first.return_value = first
+    """A session factory whose first query returns *first* from .first().
+
+    The tracker now reads the owner back on EVERY ensure_conversation call,
+    so the second query is the ownership read-back and answers with the row
+    the caller owns — user-1 / cust-1, matching what the tests ensure with.
+    scalar() answers None for any later query.
+    """
+    upsert_result = MagicMock()
+    upsert_result.first.return_value = first
+    upsert_result.scalar.return_value = None
+    readback_result = MagicMock()
+    readback_result.first.return_value = ("user-1", "cust-1")
+    readback_result.scalar.return_value = None
     session = AsyncMock()
-    session.execute = AsyncMock(return_value=result)
+    session.execute = AsyncMock(
+        side_effect=[upsert_result, readback_result]
+    )
     cm = AsyncMock()
     cm.__aenter__ = AsyncMock(return_value=session)
     cm.__aexit__ = AsyncMock(return_value=False)
@@ -234,8 +246,9 @@ class TestANewConversationEndsThePreviousOne:
             user_id="user-1",
             customer_id="cust-1",
         )
-        # How the insert is told apart from the conflict update.
-        assert "RETURNING (xmax = 0)" in str(session.execute.call_args[0][0])
+        # How the insert is told apart from the conflict update. The upsert
+        # is the first execute; the second is the ownership read-back.
+        assert "RETURNING (xmax = 0)" in str(session.execute.call_args_list[0][0][0])
 
     @pytest.mark.asyncio
     async def test_a_later_turn_that_updated_the_row_does_not(self, tracker):
