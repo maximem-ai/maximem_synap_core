@@ -936,6 +936,7 @@ class AsyncVectorWrapper:
         documents = []
         chunk_ids = []
         source_doc_ids = set()
+        sub_chunk_ids = set()
 
         for i, (chunk_text, embedding) in enumerate(zip(chunks, embeddings)):
             meta = chunk_metadata[i] if i < len(chunk_metadata) else {}
@@ -965,6 +966,12 @@ class AsyncVectorWrapper:
                 "chunk_index": chunk_index,
                 "total_chunks": meta.get("total_chunks", len(chunks)),
                 "created_at": meta.get("created_at", ""),
+                # Stage 0 sub-chunks carry their request id so the stale-row
+                # retirement below can tell one sub-chunk's rows from another
+                # writer's sub-chunks of the same document. Plain writes store
+                # the empty string, matching rows written before this key
+                # existed.
+                "sub_chunk_id": sub_chunk_id,
             }
             if scope_key == ANONYMOUS_SCOPE_SENTINEL:
                 # _scope_metadata omits user_id when the scope has none; the
@@ -981,6 +988,7 @@ class AsyncVectorWrapper:
             documents.append(doc)
             chunk_ids.append(det_id)
             source_doc_ids.add(source_doc_id)
+            sub_chunk_ids.add(sub_chunk_id)
 
         if documents:
             await _run_chroma(
@@ -989,7 +997,8 @@ class AsyncVectorWrapper:
                 documents
             )
             await self._retire_stale_chunk_rows(
-                scope, namespace, sorted(source_doc_ids), set(chunk_ids)
+                scope, namespace, sorted(source_doc_ids), set(chunk_ids),
+                sub_chunk_ids,
             )
 
         return chunk_ids
@@ -1000,6 +1009,7 @@ class AsyncVectorWrapper:
         namespace: str,
         source_doc_ids: List[str],
         keep_ids: set,
+        sub_chunk_ids: set,
     ) -> None:
         """Delete this writer's own stale rows for the re-ingested documents.
 
@@ -1020,34 +1030,55 @@ class AsyncVectorWrapper:
         keeps its rows until it does, or until the collection is migrated by
         re-ingesting its documents.
 
-        The lookup is one plain-equality fetch per document rather than a
-        single `$in` clause: the in-memory fallback matcher skips `$`
-        operators, and an ignored filter here would widen the delete set to
-        the writer's rows for every document. Running after the upsert keeps
-        cleanup best-effort — the new rows are already written, so a failed
-        pass leaves a duplicate, not a loss.
+        Retirement is scoped to the current write's sub-chunks. Stage 0
+        splits a long document into sub-chunks that share one
+        source_document_id and arrive as separate upsert_chunks_batch calls;
+        a plain per-document retirement would delete the sibling sub-chunks
+        another call just wrote. Each row stores the sub_chunk_id it was
+        written under, and only rows written under one of the current
+        write's sub-chunk ids (the empty string for plain whole-document
+        writes) are retired. A whole-document re-ingest therefore no longer
+        cleans up rows left by an earlier sub-chunked ingest of the same
+        document; those wait until the same sub-chunk is re-ingested.
+
+        The lookup pages by delete: one plain-equality fetch per document
+        per round (the in-memory fallback matcher skips `$` operators, and
+        an ignored filter here would widen the delete set to the writer's
+        rows for every document), stale rows removed, then a fresh fetch,
+        until a round retires nothing or the page comes back short. This
+        bounds the work per write instead of the old single capped fetch
+        that could never clear more rows than one page holds. Running after
+        the upsert keeps cleanup best-effort — the new rows are already
+        written, so a failed pass leaves a duplicate, not a loss.
         """
         writer_id = _chunk_scope_key(scope) or CUSTOMER_SCOPE_SENTINEL
         removed = 0
         try:
             for doc_id in source_doc_ids:
-                found = await _run_chroma(
-                    self._provider.get_all,
-                    namespace,
-                    {"source_document_id": doc_id},
-                    1000,
-                )
-                stale = [
-                    d.id
-                    for d in (found or [])
-                    if getattr(d, "id", None)
-                    and d.id not in keep_ids
-                    and (getattr(d, "metadata", None) or {}).get("user_id") == writer_id
-                ]
-                if not stale:
-                    continue
-                await _run_chroma(self._provider.delete, namespace, stale)
-                removed += len(stale)
+                while True:
+                    found = await _run_chroma(
+                        self._provider.get_all,
+                        namespace,
+                        {"source_document_id": doc_id},
+                        1000,
+                    )
+                    rows = found or []
+                    stale = [
+                        d.id
+                        for d in rows
+                        if getattr(d, "id", None)
+                        and d.id not in keep_ids
+                        and (getattr(d, "metadata", None) or {}).get("user_id") == writer_id
+                        and (getattr(d, "metadata", None) or {}).get("sub_chunk_id", "") in sub_chunk_ids
+                    ]
+                    if not stale:
+                        break
+                    await _run_chroma(self._provider.delete, namespace, stale)
+                    removed += len(stale)
+                    if len(rows) < 1000:
+                        # The page came back short: everything this fetch
+                        # could see has been examined.
+                        break
         except Exception as e:
             # Cleanup is best-effort: the new rows are already written, and a
             # failed retirement leaves a duplicate, not a loss.
