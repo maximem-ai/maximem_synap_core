@@ -73,8 +73,9 @@ class Stage23Worker(BaseIngestionWorker):
 
     # See BaseIngestionWorker.WORKER_COUNT_ENV: the env var startup.py reads to
     # size this stage's fleet; recovery uses it to spot retired workers.
-    # The default must match startup.py's for the same env var (3): a lower
-    # guess makes worker-0 drain live workers' processing lists.
+    # startup.py reads this constant to size the fleet, so the two can
+    # no longer drift: a lower guess makes worker-0 drain live workers'
+    # processing lists.
     WORKER_COUNT_ENV = "STAGE23_WORKER_COUNT"
     DEFAULT_WORKER_COUNT = 3
 

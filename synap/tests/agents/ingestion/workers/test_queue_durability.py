@@ -404,27 +404,28 @@ async def test_error_path_requeue_cap_dead_letters_persistent_failures(
     assert "giving up" in entry["error"]
 
 
-class Stage23ShapedTestWorker(ConcreteTestWorker):
-    """Mirrors Stage23Worker's recovery configuration: startup.py defaults
-    this stage's fleet to 3 when its env var is unset."""
-
-    WORKER_COUNT_ENV = "STAGE23_WORKER_COUNT"
-    DEFAULT_WORKER_COUNT = 3
-
-
 async def test_unset_count_env_falls_back_to_startup_default(
     redis, mock_status_tracker, mock_reporting, sample_payload, monkeypatch
 ):
     """With the count env var unset, recovery assumes startup.py's default
     fleet size — not 1. The old behaviour (default 1 while startup starts 3)
-    made worker-0 drain live workers' processing lists."""
+    made worker-0 drain live workers' processing lists.
+
+    Uses the real Stage23Worker: startup.py now reads its class constants
+    to size the fleet, so the test exercises the same defaults production
+    runs on instead of a local mirror."""
+    from synap.cloud.agents.ingestion.workers.stage23_worker import Stage23Worker
+
     monkeypatch.delenv("STAGE23_WORKER_COUNT", raising=False)
-    worker = Stage23ShapedTestWorker(
+    worker = Stage23Worker(
+        extractor=None,
+        config_loader=None,
         redis=redis,
         status_tracker=mock_status_tracker,
         reporting=mock_reporting,
         worker_id="stage23-worker-0",
     )
+    assert Stage23Worker.DEFAULT_WORKER_COUNT == 3
 
     raw_live1 = json.dumps({**sample_payload, "n": 1})
     raw_live2 = json.dumps({**sample_payload, "n": 2})
@@ -442,3 +443,116 @@ async def test_unset_count_env_falls_back_to_startup_default(
     # Worker 3 is beyond the default fleet: drained.
     assert await redis.llen(f"{prefix}:stage23-worker-3") == 0
     assert json.loads(await redis.lpop(worker.input_queue))["n"] == 3
+
+
+# --- Review round 2: cap path status, non-object JSON, DLQ write retry ---
+
+async def test_requeue_cap_marks_status_failed(
+    worker, redis, sample_payload
+):
+    """Hitting the requeue cap must flip the ingestion status row to FAILED.
+
+    The DLQ marker alone left the row at `processing` — the original
+    symptom. A payload with a usable ingestion_id keyed a status row at
+    enqueue, so that row must reach a terminal state."""
+    from synap.cloud.agents.ingestion.models import IngestStatus
+
+    await redis.lpush(worker.input_queue, json.dumps(sample_payload))
+
+    worker._enqueue_next = AsyncMock(side_effect=RuntimeError("redis down"))
+    worker.MAX_REQUEUES = 1
+
+    worker_task = asyncio.create_task(worker.run())
+    await asyncio.sleep(2.5)
+    await worker.stop()
+    await asyncio.sleep(0.1)
+    worker_task.cancel()
+    try:
+        await worker_task
+    except asyncio.CancelledError:
+        pass
+
+    failed_calls = [
+        c for c in worker._status.update.call_args_list
+        if c.args and str(c.args[0]) == sample_payload["ingestion_id"]
+        and len(c.args) > 1 and c.args[1] == IngestStatus.FAILED
+    ]
+    assert failed_calls, worker._status.update.call_args_list
+    assert "giving up" in failed_calls[0].kwargs["error_message"]
+
+
+@pytest.mark.parametrize("raw", ["[]", "123", "null", '"a bare string"'])
+async def test_non_object_json_is_acked_and_dead_lettered(
+    worker, redis, sample_payload, raw
+):
+    """Valid JSON that is not an object can never drive the pipeline, and
+    leaving it claimed brings it back after every restart. It is
+    dead-lettered with a FAILED marker and the claim released."""
+    await redis.lpush(worker.input_queue, raw)
+
+    worker_task = asyncio.create_task(worker.run())
+    await asyncio.sleep(0.5)
+    await worker.stop()
+    await asyncio.sleep(0.1)
+    worker_task.cancel()
+    try:
+        await worker_task
+    except asyncio.CancelledError:
+        pass
+
+    assert await redis.llen(worker.input_queue) == 0
+    assert await redis.llen(worker.processing_queue) == 0
+
+    dlq = await redis.lrange(
+        f"synap:ingestion:dlq:{worker.stage.value}:_unknown", 0, -1
+    )
+    assert len(dlq) == 1
+    entry = json.loads(dlq[0])
+    assert entry["status"] == "FAILED"
+    assert "not an object" in entry["error"]
+    assert entry["raw_payload"] == raw
+
+
+async def test_dlq_write_is_retried_before_the_claim_is_released(
+    worker, redis
+):
+    """A transient failure writing the DLQ entry is retried within the same
+    pass; once it lands, the invalid-JSON claim is released as usual."""
+    await redis.lpush(worker.input_queue, "this is not json")
+
+    real_lpush = redis.lpush
+    calls = {"n": 0}
+
+    async def flaky_lpush(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] <= 2:
+            raise ConnectionError("redis blip")
+        return await real_lpush(*args, **kwargs)
+
+    with patch.object(worker._redis, "lpush", flaky_lpush):
+        item = await worker._dequeue(timeout=1)
+
+    assert item is None  # terminal: dead-lettered, not requeued
+    dlq = await redis.lrange(
+        f"synap:ingestion:dlq:{worker.stage.value}:_unknown", 0, -1
+    )
+    assert len(dlq) == 1
+    assert await redis.llen(worker.processing_queue) == 0
+
+
+async def test_dlq_write_exhaustion_leaves_the_item_claimed(worker, redis):
+    """If every DLQ write attempt fails, the exception propagates and the
+    item stays claimed for the next restart's recovery — no loss, the
+    same contract as before the retry existed."""
+    await redis.lpush(worker.input_queue, "this is not json")
+
+    async def always_fail(*args, **kwargs):
+        raise ConnectionError("redis down for real")
+
+    with patch.object(worker._redis, "lpush", always_fail):
+        with pytest.raises(ConnectionError):
+            await worker._dequeue(timeout=1)
+
+    # Still claimed: the next start re-drives it, nothing was dropped.
+    stored = await redis.lrange(worker.processing_queue, 0, -1)
+    assert stored == ["this is not json"]

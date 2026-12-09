@@ -101,8 +101,15 @@ class BaseIngestionWorker(ABC):
     # default startup.py reads for the same env var: recovery classifies a
     # worker id as retired when its index is at or above the live count, so
     # a default lower than startup's makes worker-0 drain the processing
-    # lists of workers that are running right now.
+    # lists of workers that are running right now. startup.py reads this
+    # constant off the concrete worker class, so the two can no longer
+    # drift.
     DEFAULT_WORKER_COUNT = 1
+
+    # Attempts to write a DLQ entry before giving up and letting the
+    # exception propagate (the caller then leaves the item claimed for the
+    # next restart's recovery — no loss).
+    DLQ_WRITE_ATTEMPTS = 3
 
     # Circuit breaker (sliding window: opens if >80% of last 10 items failed)
     CIRCUIT_WINDOW_SIZE = 10
@@ -413,6 +420,11 @@ class BaseIngestionWorker(ABC):
                 f"leaving it; giving up: {error}",
                 status="FAILED",
             )
+            await self._mark_requeue_cap_failed(
+                decoded if isinstance(decoded, dict) else {},
+                f"requeued {requeues - 1} time(s) on the error path without "
+                f"leaving it; giving up: {error}",
+            )
             # The claim stays on the processing list; the caller acks it.
             return False
         self._inflight_raw = None
@@ -434,6 +446,36 @@ class BaseIngestionWorker(ABC):
                 self._worker_id, self.stage.value, e,
             )
         return True
+
+    async def _mark_requeue_cap_failed(
+        self, decoded: Dict[str, Any], error: str,
+    ) -> None:
+        """Flip the ingestion status row to FAILED on the requeue-cap path.
+
+        The DLQ marker alone left the status row at `processing` — the very
+        symptom issue #9 set out to fix. Payloads without a usable
+        ingestion id never keyed a status row (rows are created with the
+        UUID at enqueue), so there is nothing to flip for those. Best
+        effort: the DLQ entry is the durable record, and a status-store
+        outage must not turn the cap decision into an error loop.
+        """
+        raw_id = decoded.get("ingestion_id") if isinstance(decoded, dict) else None
+        try:
+            ingestion_id = UUID(raw_id)
+        except (TypeError, ValueError, AttributeError):
+            return
+        try:
+            await self._status.update(
+                ingestion_id,
+                IngestStatus.FAILED,
+                error_message=error,
+                error_stage=self.stage.value,
+            )
+        except Exception as e:  # noqa: BLE001 — best effort, DLQ is the record
+            logger.warning(
+                "ingestion_worker_status_failed_update_error worker_id=%s stage=%s ingestion_id=%s error=%s",
+                self._worker_id, self.stage.value, ingestion_id, e,
+            )
 
     async def _dequeue(self, timeout: int = 5) -> Optional[Dict[str, Any]]:
         """Claim the next item by atomically moving it to the processing list."""
@@ -472,6 +514,27 @@ class BaseIngestionWorker(ABC):
                 {"raw_payload": payload if isinstance(payload, str)
                  else bytes(payload).decode("utf-8", errors="replace")},
                 "invalid JSON on the input queue",
+                status="FAILED",
+            )
+            await self._ack_inflight()
+            return None
+        if not isinstance(item, dict):
+            # Valid JSON, but not an object — a list, a number, a string,
+            # null. Every stage reads dict keys off the payload, so these
+            # can never drive the pipeline, and leaving them claimed would
+            # bring them back after every restart (the decode succeeds, so
+            # neither the invalid-JSON path above nor the retry envelope
+            # catches them — the run loop's error path just requeues).
+            # Terminal state instead: dead-letter the raw payload and
+            # release the claim.
+            logger.error(
+                "ingestion_worker_non_object_json worker_id=%s stage=%s input_queue=%s",
+                self._worker_id, self.stage.value, self.input_queue,
+            )
+            await self._send_to_dlq(
+                {"raw_payload": payload if isinstance(payload, str)
+                 else bytes(payload).decode("utf-8", errors="replace")},
+                "valid JSON but not an object on the input queue",
                 status="FAILED",
             )
             await self._ack_inflight()
@@ -801,7 +864,26 @@ class BaseIngestionWorker(ABC):
         }
         if status is not None:
             dlq_payload["status"] = status
-        dlq_len = await self._redis.lpush(dlq_key, json.dumps(dlq_payload))
+        # Bounded retry: a transient Redis blip used to skip the caller's ack
+        # and leave the item to come back after the next restart. A couple of
+        # immediate retries rides out the blip without changing the
+        # at-least-once contract. If every attempt fails, the exception
+        # propagates: the caller skips the ack and the item waits for the
+        # next restart's recovery — no loss, same as before.
+        last_error: Optional[Exception] = None
+        for attempt in range(1, self.DLQ_WRITE_ATTEMPTS + 1):
+            try:
+                dlq_len = await self._redis.lpush(dlq_key, json.dumps(dlq_payload))
+                break
+            except Exception as e:
+                last_error = e
+                logger.warning(
+                    "ingestion_worker_dlq_write_retry worker_id=%s stage=%s dlq=%s attempt=%d/%d error=%s",
+                    self._worker_id, self.stage.value, dlq_key,
+                    attempt, self.DLQ_WRITE_ATTEMPTS, e,
+                )
+        else:
+            raise last_error
         logger.error(
             "ingestion_worker_sent_dlq worker_id=%s stage=%s ingestion_id=%s dlq=%s dlq_length=%s error=%s",
             self._worker_id,

@@ -93,6 +93,13 @@ Items that can never be processed do not cycle forever:
   flip, because the id never keyed one).
 - Raw bytes that are not valid JSON are dead-lettered and the claim is
   released, instead of coming back after every restart.
+- Valid JSON that is not an object (a list, number, string or null) is
+  dead-lettered the same way: it can never drive a stage, and leaving it
+  claimed would bring it back after every restart.
 - An item that keeps failing outside the retry envelope (e.g. the
   next-stage enqueue) is requeued at most `MAX_REQUEUES` times (3), then
-  dead-lettered with a `status: FAILED` marker.
+  dead-lettered with a `status: FAILED` marker — and its status row is
+  flipped to `FAILED` too, so it no longer reads `processing` forever.
+- A DLQ write is retried up to three attempts in the same pass; if every
+  attempt fails, the item stays claimed and waits for the next restart's
+  recovery — nothing is dropped.
