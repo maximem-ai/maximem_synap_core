@@ -2445,6 +2445,11 @@ class StorageCoordinator:
                     "entity_ids": contributor_entities,
                     "extracted_at": resolved_extracted_at,
                     "document_created_at": resolved_dct,
+                    # Stage 4's deferred-supersession gate maps these back to
+                    # the merged id: a queued action whose replacement was
+                    # absorbed here points at a contributor id, never at the
+                    # fresh merged uuid.
+                    "contributor_memory_ids": list(merge.contributor_memory_ids),
                 })
                 logger.info(
                     "Knowledge-update MERGE: synthesized merged_id=%s from %d contributors rationale=%s",

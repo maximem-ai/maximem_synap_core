@@ -760,6 +760,17 @@ class Stage4Organizer:
                     # by the current-rows lookup; the just-persisted batch is
                     # excluded — pair verdicts own those. Flag check lives in
                     # the storage method; hasattr guards older impls.
+                    #
+                    # Ordering vs. supersessions is intended: this sweep and
+                    # execute_deletions run here (before the persist gather)
+                    # because they retire rows the user explicitly named and
+                    # must not wait on this document's vector write, while a
+                    # supersession waits for its replacement's vector. A
+                    # pending-supersession old row that matches a retraction
+                    # subject is therefore retired as a retraction first —
+                    # same outcome for the row (it retires either way), only
+                    # the audit label differs; the later deferred
+                    # supersession then no-ops on the already-retired row.
                     if (
                         delete_enabled
                         and getattr(ku_result, "retraction_sweeps", None)
@@ -1083,8 +1094,10 @@ class Stage4Organizer:
         # retire the old memories once this document's own vectors persisted.
         # On a vector failure the old facts keep serving — the replacement
         # never landed, so retiring them now would lose the fact outright.
-        # The next successful ingest of the same content re-detects the
-        # supersession and retires them then. Runs before
+        # A retirement lost this way does NOT self-heal: the same content
+        # inside the 7-day content-hash idempotency window is short-circuited
+        # before detection ever runs, and the vector failure itself is
+        # reported as a partial failure, not retried. Runs before
         # _release_graph_after_write so the graph releases the retirement
         # queues are applied by the same call.
         if pending_supersessions:
@@ -1105,9 +1118,22 @@ class Stage4Organizer:
                 # batch. An old memory may retire only when its replacement
                 # actually has a vector on disk — or IS a merged record the
                 # merge leg persisted.
+                #
+                # A merged record carries a FRESH uuid (execute_merges mints
+                # one per cluster), so a queued action whose replacement was
+                # absorbed by a merge points at the contributor id, never at
+                # the merged id. Count a successfully merged record's
+                # contributors as vectorized: execute_merges only returns a
+                # record after its merged vector landed in ChromaDB, so the
+                # replacement's content is on disk under the merged id.
+                merged_contributor_ids = {
+                    str(contrib_id)
+                    for m in merged_records
+                    for contrib_id in (m.get("contributor_memory_ids") or [])
+                }
                 vectorized_ids = set(vector_result.vector_ids) | {
                     str(m["memory_id"]) for m in merged_records
-                }
+                } | merged_contributor_ids
                 driveable = []
                 for action in pending_supersessions:
                     if str(action.new_memory_id) in vectorized_ids:

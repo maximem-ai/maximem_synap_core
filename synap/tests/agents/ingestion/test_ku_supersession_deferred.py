@@ -8,8 +8,10 @@ and the replacement never got a vector, so the fact vanished outright.
 
 Now the retirement is queued in the detection block and executed only after
 the persist gather, and only when the vector leg succeeded. On a vector
-failure the old memories keep serving and the next successful ingest of the
-same content re-detects and retires them then.
+failure the old memories keep serving, and the loss does NOT self-heal: the
+same content inside the 7-day content-hash idempotency window is
+short-circuited before detection runs, and the vector failure is reported
+as a partial failure, not retried.
 
 The gate is per action, not per batch: each old memory may retire only when
 ITS replacement has a vector on disk (or IS a merged record the merge leg
@@ -312,8 +314,10 @@ async def test_empty_vector_batch_keeps_every_old_memory(monkeypatch):
 
 async def test_merged_replacement_counts_as_vectorized(monkeypatch):
     """A replacement that landed as a merged record never enters the memory
-    vector batch — the merge leg persisted it. Its old row must still retire,
-    gated on the merged record, not on the (empty) vector batch."""
+    vector batch — the merge leg persisted it under a FRESH uuid, and the
+    queued action still points at the contributor id it absorbed. The old
+    row must still retire, gated on the merged record's contributors, not
+    on the (empty) vector batch."""
     action = _action()
     organizer, storage, order = _organizer(
         monkeypatch, [action], vector_ids=[],
@@ -328,7 +332,15 @@ async def test_merged_replacement_counts_as_vectorized(monkeypatch):
         return_value=[merge]
     )
     organizer._attach_metadata_to_merges = AsyncMock(return_value=[merge])
-    storage.execute_merges = AsyncMock(return_value=[{"memory_id": action.new_memory_id}])
+    # Realistic execute_merges return: the merged row gets a fresh uuid
+    # (execute_merges mints one per cluster) and is only returned after its
+    # merged vector landed in ChromaDB. The action's replacement is the
+    # CONTRIBUTOR absorbed into that fresh row — never the merged id itself.
+    storage.execute_merges = AsyncMock(return_value=[{
+        "memory_id": str(uuid4()),
+        "content": "merged content",
+        "contributor_memory_ids": [action.new_memory_id],
+    }])
 
     output = await _run(organizer)
 
@@ -337,10 +349,41 @@ async def test_merged_replacement_counts_as_vectorized(monkeypatch):
     assert output.partial_failure is False
 
 
+async def test_merged_record_does_not_vouch_for_unrelated_replacements(monkeypatch):
+    """A merged record vectorizes only its own contributors. An old memory
+    whose replacement was neither vectorized nor absorbed by the merge
+    keeps serving."""
+    action = _action()
+    organizer, storage, order = _organizer(monkeypatch, [action], vector_ids=[])
+    monkeypatch.setenv("ENABLE_KU_MERGE_SYNTHESIS", "true")
+    merge = SimpleNamespace(contributor_memory_ids=[str(uuid4())])
+    organizer._knowledge_update_detector.detect_updates = AsyncMock(
+        return_value=_ku_result([action], enrichments=[SimpleNamespace()])
+    )
+    organizer._knowledge_update_detector.synthesize_merges = AsyncMock(
+        return_value=[merge]
+    )
+    organizer._attach_metadata_to_merges = AsyncMock(return_value=[merge])
+    storage.execute_merges = AsyncMock(return_value=[{
+        "memory_id": str(uuid4()),
+        "content": "merged content",
+        "contributor_memory_ids": [str(uuid4())],  # not this action's replacement
+    }])
+
+    output = await _run(organizer)
+
+    storage.execute_supersessions.assert_not_awaited()
+    assert output.partial_failure is True
+    assert any(
+        action.new_memory_id in d and "has no persisted vector" in d
+        for d in output.failure_details
+    )
+
+
 # ---------------------------------------------------------------------------
 # Real-coordinator tests: the mocked-leg tests above cannot see inside the
-# coordinator, so the two failure modes the review called out get one test
-# each against the real code path.
+# coordinator, so the failure modes the review called out get one test each
+# against the real code path.
 # ---------------------------------------------------------------------------
 
 async def test_real_coordinator_vector_unavailable_keeps_old_memories(monkeypatch):
@@ -363,6 +406,37 @@ async def test_real_coordinator_vector_unavailable_keeps_old_memories(monkeypatc
     assert output.partial_failure is True
     assert any(
         action.new_memory_id in d and "has no persisted vector" in d
+        for d in output.failure_details
+    )
+
+
+async def test_real_coordinator_vector_upsert_raises_keeps_old_memories(monkeypatch):
+    """A vector upsert that RAISES (not the empty-batch case above): the
+    retry wrapper gives up, the persist gather captures the exception and
+    the gate keeps the old memory serving."""
+    action = _action()
+    organizer, storage, order = _organizer(monkeypatch, [action])
+    coord, rdbms, vector = _real_storage()
+    # A non-transient error breaks out of the retry loop immediately; the
+    # empty delay schedule keeps the test fast either way.
+    monkeypatch.setenv("SYNAP_VECTOR_WRITE_RETRY_DELAYS", "")
+    coord._vector = MagicMock()
+    coord._vector.ensure_namespace = AsyncMock()
+    coord._vector.upsert_memories_batch = AsyncMock(
+        side_effect=ValueError("chroma write failed")
+    )
+    organizer._storage = coord
+    # Rebind the REAL vector leg so the raise travels the production path:
+    # persist_vector raises, _with_vector_retry re-raises, the gather turns
+    # it into a captured exception.
+    organizer._persist_vector_safe = Stage4Organizer._persist_vector_safe.__get__(organizer)
+
+    output = await _run(organizer)
+
+    rdbms.soft_delete_memory.assert_not_awaited()
+    assert output.partial_failure is True
+    assert any(
+        "supersession deferred" in d and "vector persistence" in d
         for d in output.failure_details
     )
 
