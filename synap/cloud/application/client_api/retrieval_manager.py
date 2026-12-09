@@ -6788,6 +6788,12 @@ class RetrievalManager:
                 logger.error(
                     f"Direct similarity search failed: {e}, elapsed_ms={round(elapsed_ms, 1)}"
                 )
+                # A malformed vector row or an embedding failure lands here.
+                # The arm read less (possibly nothing), so the fault must be
+                # recorded or the partial bundle ends up cached as a complete
+                # one (issue #19).
+                record_retrieval_fault(
+                    f"{_VECTOR_SEARCH_FAULT} (direct search)", e)
                 _run_detached(
                     self._track_vector_queries(
                         scope=scope,
