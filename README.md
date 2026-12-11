@@ -26,6 +26,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue?style=flat-square" alt="License" /></a>
   <a href="https://github.com/maximem-ai/maximem_synap_core/pkgs/container/maximem_synap_core"><img src="https://img.shields.io/badge/docker-0.1.0-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Docker image 0.1.0" /></a>
   <a href="https://github.com/maximem-ai/memory_and_context_eval_harness"><img src="https://img.shields.io/badge/evals-open%20harness-2ea44f?style=flat-square" alt="Open eval harness" /></a>
+  <a href="https://skills.sh/maximem-ai/maximem_synap_core/synap-core"><img src="https://skills.sh/b/maximem-ai/maximem_synap_core" alt="skills.sh" /></a>
   <!-- add the stars badge after launch -->
   <!-- add a CI badge when a CI workflow exists -->
 </p>
