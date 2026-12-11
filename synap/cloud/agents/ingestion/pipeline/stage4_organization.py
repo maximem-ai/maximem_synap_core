@@ -687,20 +687,21 @@ class Stage4Organizer:
                     # replacement exists turns a vector-upsert outage into
                     # permanent data loss — the old fact is gone from
                     # retrieval and the new one has no vector. On a vector
-                    # failure the old memories keep serving and the next
-                    # successful ingest of the same content re-detects and
-                    # retires them then.
+                    # failure the retirement is dropped: the old memories
+                    # keep serving, and nothing is retired until a later
+                    # ingest of the same content persists its replacement's
+                    # vectors and defers a new retirement.
                     #
                     # Durability of the deferred decision (deliberate): the
                     # pending retirements live only in this process's memory —
-                    # there is no persistent queue. If the process dies between
-                    # detection and retirement, the decision is lost, but the
-                    # state it would have fixed is intact: old and new rows are
-                    # both still current, so the next ingest of the same
-                    # content re-runs detection and re-queues the retirement.
-                    # A durable queue would add a failure mode (a queued
-                    # retirement whose replacement never lands) for a window
-                    # the re-detection already covers.
+                    # there is no persistent queue. If the process dies
+                    # between detection and retirement, the decision is lost
+                    # and is NOT recovered by re-ingesting: the old row stays
+                    # current until a future ingest of the same content runs
+                    # detection again and defers a new retirement. A durable
+                    # queue would add a failure mode (a queued retirement
+                    # whose replacement never lands) without a compensating
+                    # recovery.
                     pending_supersessions = ku_result.supersessions
                     skipped_count = await self._storage.execute_skips(
                         actions=ku_result.skips,
