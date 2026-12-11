@@ -1097,16 +1097,7 @@ class ConversationTracker:
                     f"(trigger: {trigger.value}): {e}",
                     exc_info=True,
                 )
-                # Store failure in Redis for status reporting
-                try:
-                    r = await storage._get_redis()
-                    failure_key = f"compaction_failed:{conversation_id}"
-                    await r.setex(failure_key, 3600, json.dumps({
-                        "error_message": str(e),
-                        "failed_at": datetime.now(timezone.utc).isoformat(),
-                    }))
-                except Exception:
-                    pass  # Best-effort failure tracking
+                await storage.set_compaction_failed(conversation_id, str(e))
 
         asyncio.create_task(_compact_async())
 

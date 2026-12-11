@@ -31,6 +31,27 @@ from .models import (
 
 logger = logging.getLogger(__name__)
 
+_CLEAR_OLDER_FAILURE = """
+local value = redis.call('GET', KEYS[1])
+if not value then return 0 end
+local ok, marker = pcall(cjson.decode, value)
+if not ok or type(marker) ~= 'table' then return 0 end
+-- Older markers without an integer timestamp expire by TTL; never delete one blindly.
+local failed_at = tonumber(marker.failed_at_epoch_us)
+if failed_at and failed_at <= tonumber(ARGV[1]) then
+    return redis.call('DEL', KEYS[1])
+end
+return 0
+"""
+
+
+def _epoch_microseconds(value: datetime) -> int:
+    """Use integer UTC time for ordering failure and success attempts."""
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    delta = value.astimezone(timezone.utc) - datetime(1970, 1, 1, tzinfo=timezone.utc)
+    return (delta.days * 86400 + delta.seconds) * 1_000_000 + delta.microseconds
+
 
 async def _compare_and_write(r, key: str, token: str, action: str, ttl_seconds: int = 0) -> bool:
     """Atomically apply ``action`` to ``key`` only while ``token`` owns it.
@@ -231,6 +252,49 @@ class CompactionStorage:
         except Exception as e:
             logger.warning(f"Redis lock clear failed: {e}")
 
+    async def set_compaction_failed(self, conversation_id: str, error: str) -> None:
+        """Record the most recent failure for one hour (best effort)."""
+        conversation_id = coerce_conversation_id(conversation_id)
+        try:
+            r = await self._get_redis()
+            failed_at = datetime.now(timezone.utc)
+            await r.setex(
+                f"compaction_failed:{conversation_id}",
+                3600,
+                json.dumps({
+                    "error_message": str(error),
+                    "failed_at": failed_at.isoformat(),
+                    "failed_at_epoch_us": _epoch_microseconds(failed_at),
+                }),
+            )
+        except Exception as e:
+            logger.warning(f"Redis failure marker write failed: {e}")
+
+    async def get_compaction_failure(self, conversation_id: str) -> Optional[Dict[str, Any]]:
+        """Return the most recent failure marker, if present."""
+        conversation_id = coerce_conversation_id(conversation_id)
+        try:
+            r = await self._get_redis()
+            data = await r.get(f"compaction_failed:{conversation_id}")
+            return json.loads(data) if data else None
+        except Exception as e:
+            logger.warning(f"Redis failure marker read failed: {e}")
+            return None
+
+    async def clear_compaction_failed(self, conversation_id: str, succeeded_at: datetime) -> None:
+        """Atomically clear only a failure older than this successful result."""
+        conversation_id = coerce_conversation_id(conversation_id)
+        try:
+            r = await self._get_redis()
+            await r.eval(
+                _CLEAR_OLDER_FAILURE,
+                1,
+                f"compaction_failed:{conversation_id}",
+                _epoch_microseconds(succeeded_at),
+            )
+        except Exception as e:
+            logger.warning(f"Redis failure marker clear failed: {e}")
+
     @asynccontextmanager
     async def compaction_lock(self, conversation_id: str, ttl_seconds: int = 120):
         """Acquire the compaction lock, renew it while held, release on exit.
@@ -407,21 +471,10 @@ class CompactionStorage:
         API paths write is used, so ``get_compaction_status()`` reports the
         abort as a failed compaction.
         """
-        try:
-            r = await self._get_redis()
-            await r.setex(
-                f"compaction_failed:{coerce_conversation_id(conversation_id)}",
-                3600,
-                json.dumps({
-                    "error_message": (
-                        "Compaction aborted: its lock could no longer be "
-                        "confirmed as ours"
-                    ),
-                    "failed_at": datetime.now(timezone.utc).isoformat(),
-                }),
-            )
-        except Exception:
-            pass  # Best-effort failure tracking
+        await self.set_compaction_failed(
+            conversation_id,
+            "Compaction aborted: its lock could no longer be confirmed as ours",
+        )
 
     # ==========================================================================
     # Postgres Operations (Persistent Storage)

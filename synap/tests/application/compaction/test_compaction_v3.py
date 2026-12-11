@@ -364,6 +364,8 @@ def manager_with(llm, monkeypatch, existing=None, min_span=0):
     storage = MagicMock()
     storage.get_latest = AsyncMock(return_value=existing)
     storage.save = AsyncMock()
+    storage.set_compaction_failed = AsyncMock()
+    storage.clear_compaction_failed = AsyncMock()
     manager = CompactionManager(llm_manager=llm, storage=storage)
     manager._load_config = AsyncMock(return_value=CompactionConfig())
     manager._resolve_client_id = AsyncMock(return_value=None)
@@ -436,6 +438,7 @@ class TestManager:
         manager, storage = manager_with(ScriptedLLM(FIRST_OUTPUT), monkeypatch)
         result = await manager.compact("c1", "inst", msgs(*FIRST_TURNS), force=True)
         storage.save.assert_awaited_once()
+        storage.clear_compaction_failed.assert_awaited_once_with("c1", result.metadata.created_at)
         assert result.context_block.startswith("## Conversation so far")
         assert result.narrative_summary.overview == result.context_block
         assert result.narrative_summary.factual_paragraph == "" == result.narrative_summary.conversational_paragraph
@@ -475,6 +478,7 @@ class TestManager:
         manager, storage = manager_with(ScriptedLLM(), monkeypatch, existing=existing)
         assert await manager.compact("c1", "inst", msgs(*FIRST_TURNS), force=True) is existing
         storage.save.assert_not_called()
+        storage.clear_compaction_failed.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_a_failed_update_stores_nothing(self, monkeypatch):
@@ -482,6 +486,8 @@ class TestManager:
         with pytest.raises(CompactionError):
             await manager.compact("c1", "inst", msgs(*FIRST_TURNS), force=True)
         storage.save.assert_not_called()
+        storage.set_compaction_failed.assert_awaited_once()
+        storage.clear_compaction_failed.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_metering_uses_the_real_token_counts(self, monkeypatch):

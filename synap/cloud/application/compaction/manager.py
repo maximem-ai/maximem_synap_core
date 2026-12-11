@@ -222,6 +222,45 @@ class CompactionManager(ICompactionManager):
         context_window: Optional[int] = None,
         model: Optional[str] = None,
     ) -> Optional[CompactedContext]:
+        """Track the outcome for every compaction caller, including the worker."""
+        try:
+            return await self._compact(
+                conversation_id=conversation_id,
+                instance_id=instance_id,
+                messages=messages,
+                config=config,
+                trigger_type=trigger_type,
+                force=force,
+                strategy=strategy,
+                target_tokens=target_tokens,
+                user_id=user_id,
+                customer_id=customer_id,
+                client_id=client_id,
+                scope_path=scope_path,
+                context_window=context_window,
+                model=model,
+            )
+        except Exception as exc:
+            await self.storage.set_compaction_failed(conversation_id, str(exc))
+            raise
+
+    async def _compact(
+        self,
+        conversation_id: str,
+        instance_id: str,
+        messages: List[ConversationMessage],
+        config: Optional[CompactionConfig] = None,
+        trigger_type: CompactionTriggerType = CompactionTriggerType.MANUAL_API,
+        force: bool = False,
+        strategy: Optional[str] = None,
+        target_tokens: Optional[int] = None,
+        user_id: Optional[str] = None,
+        customer_id: Optional[str] = None,
+        client_id: Optional[str] = None,
+        scope_path: Optional[Dict[str, str]] = None,
+        context_window: Optional[int] = None,
+        model: Optional[str] = None,
+    ) -> Optional[CompactedContext]:
         """
         Compact the conversation: update its stored record with the turns
         after the record's boundary.
@@ -401,6 +440,9 @@ class CompactionManager(ICompactionManager):
                 latency_ms=int(total_latency),
             )
 
+        await self.storage.clear_compaction_failed(
+            conversation_id, compacted_context.metadata.created_at
+        )
         return compacted_context
 
     def _continuable_record(
