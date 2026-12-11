@@ -332,3 +332,43 @@ class TestRecordMessageRefusesBlankUserId:
 
         assert exc_info.value.status_code == 400
         tracker_mock.assert_not_called()
+
+
+class TestRecordMessageRefusesForeignConversationB2C:
+    """On a B2C instance (equals_customer) the effective customer is the
+    user id: a caller recording into another user's conversation collapses
+    to a different customer and must be refused, not appended. Route-level
+    guard next to the blank-user_id refusals above."""
+
+    @pytest.mark.asyncio
+    async def test_b2c_caller_on_foreign_conversation_is_refused_403(self):
+        request = sdk_conversations.RecordMessageRequest(
+            conversation_id=CONV_ID,
+            role="user",
+            content="hello",
+            user_id="user-a",
+        )
+
+        tracker_mock = MagicMock()
+        tracker_mock.ensure_conversation = AsyncMock(
+            side_effect=sdk_conversations.ConversationOwnershipError(
+                "conversation owned by another user"
+            )
+        )
+
+        with patch.object(
+            sdk_conversations, "_get_tracker", return_value=tracker_mock
+        ), patch.object(
+            sdk_conversations, "_load_user_context_isolation",
+            new=AsyncMock(return_value="equals_customer"),
+        ), patch.object(
+            sdk_conversations, "_b2c_check", new=AsyncMock(return_value=None)
+        ):
+            with pytest.raises(HTTPException) as exc_info:
+                await sdk_conversations.record_message(
+                    request=request, auth=_make_auth()
+                )
+
+        assert exc_info.value.status_code == 403
+        # The foreign write never reached the message path.
+        tracker_mock.record_message.assert_not_called()
