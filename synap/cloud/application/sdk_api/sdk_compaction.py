@@ -167,11 +167,17 @@ async def _verify_conversation_ownership(
     session: AsyncSession,
     conversation_id: str,
     instance_id: str,
+    user_id: Optional[str] = None,
 ) -> bool:
     """Verify that the instance owns the conversation.
 
     Post-migration 063: conversation_id is TEXT, so any opaque string the
     SDK provided is accepted. No UUID shape check required.
+
+    When *user_id* is given, the conversation must also belong to that user
+    (a blank stored user_id passes, for rows written before identity was
+    recorded on every write path). Without it the check is instance-scoped
+    only, which is how every caller before the user-scoping fix behaved.
     """
     from sqlalchemy import text
     from synap.cloud.shared.conversation_id_norm import coerce_conversation_id
@@ -184,13 +190,22 @@ async def _verify_conversation_ownership(
     # non-UUID id like ``pgv2_xxx``.
     conversation_id = coerce_conversation_id(conversation_id)
 
+    # Built conditionally rather than binding a NULL: asyncpg cannot infer a
+    # type for an untyped NULL comparison.
+    conditions = ["conversation_id = :cid", "instance_id = :iid"]
+    params: Dict[str, Any] = {"cid": conversation_id, "iid": instance_id}
+    if user_id:
+        conditions.append(
+            "(user_id IS NULL OR COALESCE(user_id, '') = '' OR user_id = :uid)"
+        )
+        params["uid"] = user_id
+
     result = await session.execute(
-        text("""
+        text(f"""
             SELECT COUNT(*) FROM conversation
-            WHERE conversation_id = :cid
-              AND instance_id = :iid
+            WHERE {' AND '.join(conditions)}
         """),
-        {"cid": conversation_id, "iid": instance_id},
+        params,
     )
     count = result.scalar()
     return count > 0
@@ -203,6 +218,7 @@ async def _verify_conversation_ownership(
 @router.post("/compact", response_model=CompactConversationResponse)
 async def compact_conversation(
     request: CompactConversationRequest,
+    user_id: Optional[str] = None,
     auth: SDKAuthContext = Depends(get_sdk_auth),
     session: AsyncSession = Depends(get_async_session),
 ):
@@ -214,6 +230,8 @@ async def compact_conversation(
 
     Args:
         request: Compaction request with conversation_id and options
+        user_id: Optional owner check. When given, the conversation must
+            belong to this user, not merely to the authenticated instance.
         auth: SDK authentication context
         session: Database session
 
@@ -222,7 +240,7 @@ async def compact_conversation(
 
     Raises:
         400: Conversation not found
-        403: Access denied (conversation not owned by instance)
+        403: Access denied (conversation not owned by instance or user)
         409: Compaction already in progress
         500: Unexpected error
     """
@@ -232,6 +250,7 @@ async def compact_conversation(
             session,
             request.conversation_id,
             auth.instance_id,
+            user_id=user_id,
         )
 
         if not owns_conversation:
@@ -249,7 +268,9 @@ async def compact_conversation(
             )
 
         # 3. Load messages
-        messages = await _storage.load_conversation_messages(request.conversation_id)
+        messages = await _storage.load_conversation_messages(
+            request.conversation_id, user_id=user_id
+        )
 
         if not messages:
             raise HTTPException(
@@ -264,7 +285,9 @@ async def compact_conversation(
         # compacts, as it always has: compact() no longer makes a first
         # summary on its own when the thresholds say it is not due, and a
         # caller polling the status would otherwise wait on "not_started".
-        first = await _storage.get_latest(conversation_id=request.conversation_id) is None
+        first = await _storage.get_latest(
+            conversation_id=request.conversation_id, user_id=user_id
+        ) is None
 
         # Atomically acquire the compaction lock; a concurrent request that
         # passed the pre-check above still cannot double-acquire here.
@@ -317,6 +340,7 @@ async def compact_conversation(
         try:
             existing = await _storage.get_latest(
                 conversation_id=request.conversation_id,
+                user_id=user_id,
             )
             if existing:
                 age = (datetime.now(timezone.utc) - existing.metadata.created_at).total_seconds()
@@ -369,6 +393,7 @@ async def get_compacted_context(
     conversation_id: str,
     version: Optional[int] = None,
     format: str = "structured",
+    user_id: Optional[str] = None,
     auth: SDKAuthContext = Depends(get_sdk_auth),
     session: AsyncSession = Depends(get_async_session),
 ):
@@ -381,6 +406,8 @@ async def get_compacted_context(
         conversation_id: The conversation to retrieve compacted context for
         version: Specific version (optional, defaults to latest)
         format: Output format - "structured" | "narrative" | "bullet_points"
+        user_id: Optional owner check. When given, the conversation must
+            belong to this user, not merely to the authenticated instance.
         auth: SDK authentication context
         session: Database session
 
@@ -388,7 +415,7 @@ async def get_compacted_context(
         Compacted context with formatted text and structured extractions
 
     Raises:
-        403: Access denied (conversation not owned by instance)
+        403: Access denied (conversation not owned by instance or user)
         404: No compacted context found
         500: Unexpected error
     """
@@ -398,6 +425,7 @@ async def get_compacted_context(
             session,
             conversation_id,
             auth.instance_id,
+            user_id=user_id,
         )
 
         if not owns_conversation:
@@ -411,10 +439,12 @@ async def get_compacted_context(
             compacted = await _storage.get_version(
                 conversation_id=conversation_id,
                 version=version,
+                user_id=user_id,
             )
         else:
             compacted = await _storage.get_latest(
                 conversation_id=conversation_id,
+                user_id=user_id,
             )
 
         if not compacted:
@@ -469,6 +499,7 @@ async def get_context_for_prompt_endpoint(
     response: Response,  # injected by FastAPI for setting Deprecation headers
     conversation_id: str = "",
     style: str = "structured",
+    user_id: Optional[str] = None,
     auth: SDKAuthContext = Depends(get_sdk_auth),
     session: AsyncSession = Depends(get_async_session),
 ):
@@ -488,6 +519,8 @@ async def get_context_for_prompt_endpoint(
     Args:
         conversation_id: The conversation to retrieve context for
         style: Formatting style - "structured" | "narrative" | "bullet_points"
+        user_id: Optional owner check. When given, the conversation must
+            belong to this user, not merely to the authenticated instance.
         auth: SDK authentication context
         session: Database session
     """
@@ -510,7 +543,7 @@ async def get_context_for_prompt_endpoint(
     try:
         # 1. Verify ownership
         owns_conversation = await _verify_conversation_ownership(
-            session, conversation_id, auth.instance_id,
+            session, conversation_id, auth.instance_id, user_id=user_id,
         )
         if not owns_conversation:
             raise HTTPException(
@@ -521,6 +554,7 @@ async def get_context_for_prompt_endpoint(
         # 2. Get compacted context
         compacted = await _storage.get_latest(
             conversation_id=conversation_id,
+            user_id=user_id,
         )
 
         # 3. Load recent messages
@@ -551,6 +585,7 @@ async def get_context_for_prompt_endpoint(
                 recent_msgs = await _storage.load_messages_since_compaction(
                     conversation_id=conversation_id,
                     cutoff_timestamp=end_timestamp,
+                    user_id=user_id,
                 )
 
             # Compute staleness
@@ -566,7 +601,9 @@ async def get_context_for_prompt_endpoint(
             quality_warning = compacted.quality_assurance.quality_warning
         else:
             # No compaction yet — load all messages as recent
-            recent_msgs = await _storage.load_conversation_messages(conversation_id)
+            recent_msgs = await _storage.load_conversation_messages(
+                conversation_id, user_id=user_id
+            )
 
         # 4. Format recent messages and append to output
         if recent_msgs:
@@ -645,6 +682,7 @@ async def get_conversation_turns(
     conversation_id: str,
     start: int = 1,
     limit: int = 200,
+    user_id: Optional[str] = None,
     auth: SDKAuthContext = Depends(get_sdk_auth),
     session: AsyncSession = Depends(get_async_session),
 ):
@@ -652,13 +690,20 @@ async def get_conversation_turns(
     numbers them, so an SDK can fill its local store with turns another
     process wrote. The SDK searches its store locally; this route only
     copies turns, it does not search.
+
+    When *user_id* is given, the conversation must belong to that user, not
+    merely to the authenticated instance.
     """
-    if not await _verify_conversation_ownership(session, conversation_id, auth.instance_id):
+    if not await _verify_conversation_ownership(
+        session, conversation_id, auth.instance_id, user_id=user_id
+    ):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
                             detail="Conversation not found or access denied")
     from synap.cloud.application.compaction.manager import order_messages
 
-    messages = order_messages(await _storage.load_conversation_messages(conversation_id))
+    messages = order_messages(await _storage.load_conversation_messages(
+        conversation_id, user_id=user_id
+    ))
     start = max(1, start)
     limit = max(1, min(limit, MAX_TURNS_PER_PAGE))
     page = messages[start - 1:start - 1 + limit]
@@ -672,6 +717,7 @@ async def get_conversation_turns(
 @router.get("/{conversation_id}/compaction/status", response_model=CompactionStatusResponse)
 async def get_compaction_status(
     conversation_id: str,
+    user_id: Optional[str] = None,
     auth: SDKAuthContext = Depends(get_sdk_auth),
     session: AsyncSession = Depends(get_async_session),
 ):
@@ -682,6 +728,8 @@ async def get_compaction_status(
 
     Args:
         conversation_id: The conversation to check status for
+        user_id: Optional owner check. When given, the conversation must
+            belong to this user, not merely to the authenticated instance.
         auth: SDK authentication context
         session: Database session
 
@@ -689,7 +737,7 @@ async def get_compaction_status(
         Compaction status with completion details if available
 
     Raises:
-        403: Access denied (conversation not owned by instance)
+        403: Access denied (conversation not owned by instance or user)
         500: Unexpected error
     """
     try:
@@ -698,6 +746,7 @@ async def get_compaction_status(
             session,
             conversation_id,
             auth.instance_id,
+            user_id=user_id,
         )
 
         if not owns_conversation:
@@ -719,6 +768,7 @@ async def get_compaction_status(
         # 3. Get latest compaction
         compacted = await _storage.get_latest(
             conversation_id=conversation_id,
+            user_id=user_id,
         )
 
         if compacted:

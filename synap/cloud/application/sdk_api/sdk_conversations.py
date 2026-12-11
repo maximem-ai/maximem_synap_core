@@ -44,7 +44,10 @@ from synap.cloud.application.sdk_api.sdk_memories import (
     AttachmentResult, _resolve_scope,
     get_ingestion_manager,
 )
-from synap.cloud.application.conversation.tracker import ConversationTracker
+from synap.cloud.application.conversation.tracker import (
+    ConversationOwnershipError,
+    ConversationTracker,
+)
 from synap.cloud.application.ingestion import IngestionManager as CoreIngestionManager
 from synap.cloud.shared.hook_signals import log_rate_limited
 from synap.cloud.application.models.errors import RateLimitExceeded, ValidationError
@@ -230,6 +233,16 @@ async def record_message(
     approximate_token_count).
     """
     user_id = request.user_id
+    # An empty user_id is refused before anything is written, same as
+    # /conversations/ingest: the ownership gates compare the caller's id
+    # against the stored row, and a blank caller id would either claim a
+    # legacy row or slip past the comparison. The request model already
+    # requires the field; this catches whitespace-only values too.
+    if not user_id.strip():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="user_id must not be empty",
+        )
     tracker = _get_tracker()
     # Do this before an image read, which may take up to the vision timeout.
     # The client-supplied timestamp remains authoritative for replayed turns.
@@ -305,6 +318,14 @@ async def record_message(
             attachments=[AttachmentResult(**read.attachment()) for read in reads],
         )
 
+    except ConversationOwnershipError:
+        # The conversation row exists and names a different user. Same answer
+        # as "not found" would give away nothing extra by differing, but the
+        # caller reusing an id is a bug on their side worth naming plainly.
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Conversation belongs to a different user",
+        )
     except Exception as e:
         logger.exception("Failed to record conversation message")
         raise HTTPException(
@@ -581,7 +602,7 @@ async def _load_conversation_gate_row(coerced_cid: str):
         result = await session.execute(
             text("""
                 SELECT transcript_hash, message_count, last_ingestion_id,
-                       external_conversation_id
+                       external_conversation_id, user_id, customer_id
                 FROM conversation
                 WHERE conversation_id = :cid
             """),
@@ -838,6 +859,17 @@ async def ingest_transcript(
     external_cid = request.conversation_id
     coerced_cid = coerce_conversation_id(external_cid)
 
+    # An empty user_id is refused before anything else: the ownership gates
+    # compare the caller's id against the stored row, and a blank caller id
+    # would either claim a legacy row or slip past the comparison. The
+    # request model already sets min_length=1; this catches whitespace-only
+    # values too.
+    if not request.user_id.strip():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="user_id must not be empty",
+        )
+
     # ---- 1. Normalize transcript into turn dicts (spec §4.4 step 1) ----
     if isinstance(request.transcript, str):
         raw_text = request.transcript.strip()
@@ -958,6 +990,31 @@ async def ingest_transcript(
         # ---- 3. Idempotency gate (spec §4.4 step 2) ----
         row = await _load_conversation_gate_row(coerced_cid)
         if row is not None:
+            # Ownership gate BEFORE the existing-row branches. The duplicate
+            # and streamed-turn paths below re-enqueue extraction, finalize
+            # the conversation and hand back its turn counts without ever
+            # reaching `record_transcript`'s `ensure_conversation` check, so
+            # a caller supplying another user's conversation_id could
+            # overwrite that conversation's metadata and hash and mark it
+            # completed without seeing the 403. Same semantics as
+            # `ensure_conversation`: a blank stored owner passes (rows
+            # written before identity was recorded keep working, and the
+            # write side claims them on the next message), a mismatch
+            # raises. Both identity columns are compared: a caller who
+            # matches on user_id but names a different customer is refused
+            # the same way, and an empty caller user_id is refused up front
+            # rather than silently claiming or passing the row.
+            stored_user_id = row[4]
+            stored_customer_id = row[5]
+            if stored_user_id and request.user_id and stored_user_id != request.user_id:
+                raise ConversationOwnershipError(
+                    "conversation already belongs to a different user"
+                )
+            if (stored_customer_id and effective_customer_id
+                    and stored_customer_id != effective_customer_id):
+                raise ConversationOwnershipError(
+                    "conversation already belongs to a different customer"
+                )
             existing_hash = row[0]
             message_count = row[1] or 0
             last_ingestion_id = row[2]
@@ -1123,6 +1180,13 @@ async def ingest_transcript(
 
     except HTTPException:
         raise
+    except ConversationOwnershipError:
+        # `record_transcript` propagates it from `ensure_conversation`: the
+        # pushed transcript names a conversation another user already opened.
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Conversation belongs to a different user",
+        )
     except ValidationError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

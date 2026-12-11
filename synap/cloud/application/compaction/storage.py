@@ -141,6 +141,54 @@ class CompactionStorage:
         """Generate Redis cache key."""
         return f"compacted:{conversation_id}:latest"
 
+    async def _conversation_matches_identity(
+        self,
+        conversation_id: str,
+        user_id: Optional[str],
+        customer_id: Optional[str],
+    ) -> bool:
+        """Whether the conversation row belongs to the requesting identity.
+
+        Every read below is keyed by the conversation id alone — the Redis
+        cache key, the compaction versions and the message rows carry no user
+        segment of their own. A caller that scopes its read by user or
+        customer therefore has the conversation's owner verified against the
+        row first, or a mismatched identity would be served another user's
+        summary and turns out of the very caches this check runs in front of.
+
+        A blank stored value passes: rows written before identity was
+        recorded on every write path keep working, and the write side claims
+        them on the next message. An empty *user_id* / *customer_id* argument
+        means "no filter on this dimension" and keeps the unscoped behavior.
+        """
+        if not user_id and not customer_id:
+            return True
+
+        conditions = ["conversation_id = :cid"]
+        params: Dict[str, Any] = {"cid": conversation_id}
+        if user_id:
+            conditions.append(
+                "(user_id IS NULL OR COALESCE(user_id, '') = '' OR user_id = :uid)"
+            )
+            params["uid"] = user_id
+        if customer_id:
+            conditions.append(
+                "(customer_id IS NULL OR COALESCE(customer_id, '') = '' "
+                "OR customer_id = :cust)"
+            )
+            params["cust"] = customer_id
+
+        session_factory = get_session_factory()
+        async with session_factory() as session:
+            result = await session.execute(
+                text(
+                    f"SELECT 1 FROM conversation "
+                    f"WHERE {' AND '.join(conditions)} LIMIT 1"
+                ),
+                params,
+            )
+            return result.first() is not None
+
     # ==========================================================================
     # Compaction Lock (prevent concurrent compaction)
     # ==========================================================================
@@ -561,9 +609,22 @@ class CompactionStorage:
     async def get_latest(
         self,
         conversation_id: str,
+        user_id: Optional[str] = None,
+        customer_id: Optional[str] = None,
     ) -> Optional[CompactedContext]:
-        """Get latest compacted context (cache first, then Postgres)."""
+        """Get latest compacted context (cache first, then Postgres).
+
+        When *user_id* or *customer_id* is given, the conversation's owner is
+        verified before anything is served: the cache key below carries the
+        conversation id only, so a mismatched identity must not be answered
+        from it (nor from Postgres). Omitting both keeps the unscoped
+        behavior callers have always had.
+        """
         conversation_id = coerce_conversation_id(conversation_id)
+        if not await self._conversation_matches_identity(
+            conversation_id, user_id, customer_id
+        ):
+            return None
         # Try cache first
         cached = await self.get_from_cache(conversation_id)
         if cached:
@@ -604,9 +665,19 @@ class CompactionStorage:
         self,
         conversation_id: str,
         version: int,
+        user_id: Optional[str] = None,
+        customer_id: Optional[str] = None,
     ) -> Optional[CompactedContext]:
-        """Get specific version of compacted context."""
+        """Get specific version of compacted context.
+
+        Identity-scoped like `get_latest`: a caller that names a user or
+        customer is answered only when the conversation row agrees.
+        """
         conversation_id = coerce_conversation_id(conversation_id)
+        if not await self._conversation_matches_identity(
+            conversation_id, user_id, customer_id
+        ):
+            return None
         session_factory = get_session_factory()
 
         async with session_factory() as session:
@@ -761,10 +832,21 @@ class CompactionStorage:
 
     async def load_conversation_messages(
         self,
-        conversation_id: str
+        conversation_id: str,
+        user_id: Optional[str] = None,
+        customer_id: Optional[str] = None,
     ) -> List[ConversationMessage]:
-        """Load messages for a conversation."""
+        """Load messages for a conversation.
+
+        Identity-scoped like `get_latest`: the message table has no user
+        column, so a caller that names a user or customer has the
+        conversation's owner verified first, and a mismatch returns nothing.
+        """
         conversation_id = coerce_conversation_id(conversation_id)
+        if not await self._conversation_matches_identity(
+            conversation_id, user_id, customer_id
+        ):
+            return []
         session_factory = get_session_factory()
         
         async with session_factory() as session:
@@ -817,6 +899,8 @@ class CompactionStorage:
         self,
         conversation_id: str,
         cutoff_timestamp: str,
+        user_id: Optional[str] = None,
+        customer_id: Optional[str] = None,
     ) -> List[ConversationMessage]:
         """Load messages that arrived after the last compaction cutoff.
 
@@ -824,8 +908,15 @@ class CompactionStorage:
             conversation_id: The conversation to load messages for.
             cutoff_timestamp: ISO timestamp from source_message_range.end_timestamp.
                 Only messages with timestamp strictly after this are returned.
+            user_id / customer_id: Identity scope, verified against the
+                conversation's owner like every other read here. None keeps
+                the unscoped behavior.
         """
         conversation_id = coerce_conversation_id(conversation_id)
+        if not await self._conversation_matches_identity(
+            conversation_id, user_id, customer_id
+        ):
+            return []
         session_factory = get_session_factory()
 
         async with session_factory() as session:
@@ -883,6 +974,8 @@ class CompactionStorage:
         self,
         conversation_id: str,
         after_timestamp: Optional[str] = None,
+        user_id: Optional[str] = None,
+        customer_id: Optional[str] = None,
     ) -> List[ConversationMessage]:
         """Load raw buffered messages from Redis.
 
@@ -891,9 +984,17 @@ class CompactionStorage:
         optionally filtering to only messages after *after_timestamp*
         (ISO 8601 string from the last compaction's source_message_range).
 
+        Identity-scoped like the Postgres reads: the buffer key carries no
+        user segment, so a caller that names a user or customer has the
+        conversation's owner verified first.
+
         Returns an empty list on any failure (non-fatal).
         """
         conversation_id = coerce_conversation_id(conversation_id)
+        if not await self._conversation_matches_identity(
+            conversation_id, user_id, customer_id
+        ):
+            return []
         try:
             r = await self._get_redis()
             redis_key = f"conv_messages:{conversation_id}"
