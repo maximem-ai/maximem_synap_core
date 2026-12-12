@@ -6,6 +6,7 @@ from typing import Optional, Union
 from uuid import UUID
 
 from redis.asyncio import Redis
+from redis.exceptions import WatchError
 
 from synap.cloud.agents.ingestion.models import IngestResponse, Scope
 
@@ -102,6 +103,41 @@ class IdempotencyChecker:
             return IngestResponse.model_validate_json(cached).ingestion_id
         except Exception:
             return None
+
+    async def forget(
+        self,
+        ingestion_id: UUID,
+        request_id: str,
+        content_hash: str,
+        scope: Scope,
+    ) -> None:
+        """Drop the stored responses that still point at `ingestion_id`.
+
+        Used when that ingestion failed, so the same request or text can be sent
+        again. Each key is read and deleted in one WATCH transaction: if another
+        send has stored a newer ingestion there in the meantime, its entry stays.
+        """
+        for key in (f"idempotency:request:{request_id}", self._hash_key(content_hash, scope)):
+            await self._delete_if_held_by(key, ingestion_id)
+
+    async def _delete_if_held_by(self, key: str, ingestion_id: UUID) -> None:
+        async with self._redis.pipeline(transaction=True) as pipe:
+            try:
+                await pipe.watch(key)
+                cached = await pipe.get(key)
+                if not cached or cached in (b"processing", "processing"):
+                    return
+                try:
+                    holder = IngestResponse.model_validate_json(cached).ingestion_id
+                except Exception:
+                    return
+                if holder != ingestion_id:
+                    return
+                pipe.multi()
+                pipe.delete(key)
+                await pipe.execute()
+            except WatchError:
+                return
 
     async def try_reserve(
         self,

@@ -157,13 +157,40 @@ def describe(key: str, item: Dict[str, Any]) -> str:
     )
 
 
+async def _resent_as(redis: Any, item: Dict[str, Any]) -> Optional[str]:
+    """The newer ingestion that holds this dead letter's text, if the text was sent again.
+
+    A send of the same text after a failure is ingested as new, and its response
+    replaces the failed one under the content hash. Replaying the dead letter as
+    well would store the text twice. Anything unreadable returns None, so the
+    item is judged by its error as before.
+    """
+    try:
+        from synap.cloud.agents.ingestion.models import IngestDocumentRequest
+        from synap.cloud.application.ingestion.idempotency import (
+            IdempotencyChecker, normalized_content_hash,
+        )
+
+        request = IngestDocumentRequest.model_validate(item["request"])
+        if not isinstance(request.content, str):
+            return None
+        holder = await IdempotencyChecker(redis).owner_of(
+            normalized_content_hash(request.content), request.scope)
+    except Exception:
+        return None
+    if holder is None or str(holder) == str(item.get("ingestion_id")):
+        return None
+    return str(holder)
+
+
 async def replay(redis: Any, *, commit: bool = False, stage: Optional[str] = None,
                  client: Optional[str] = None, ingestion_id: Optional[str] = None,
                  include_terminal: bool = False) -> Dict[str, int]:
     """Re-enqueue replayable dead letters. Reports without acting unless ``commit``."""
     found = await collect(redis, stage, client, ingestion_id)
     counts = {"found": len(found), "replayed": 0, "skipped_terminal": 0,
-              "skipped_exhausted": 0, "skipped_unknown_stage": 0}
+              "skipped_exhausted": 0, "skipped_unknown_stage": 0,
+              "skipped_superseded": 0}
 
     for key, _idx, item in found:
         print(describe(key, item))
@@ -183,6 +210,11 @@ async def replay(redis: Any, *, commit: bool = False, stage: Optional[str] = Non
         if kind == "terminal" and not include_terminal:
             counts["skipped_terminal"] += 1
             print("        -> SKIP: terminal error, use --terminal to force")
+            continue
+        holder = await _resent_as(redis, item)
+        if holder is not None:
+            counts["skipped_superseded"] += 1
+            print("        -> SKIP: the same text was sent again as ingestion %s" % holder)
             continue
 
         if not commit:

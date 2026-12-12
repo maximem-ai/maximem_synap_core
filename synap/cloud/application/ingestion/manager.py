@@ -373,11 +373,7 @@ class IngestionManager:
                 if not skip_per_minute_check:
                     await self._check_rate_limit(request)
                 content_hash = self._compute_content_hash(request.content)
-                existing = await self._idempotency.check(
-                    request_id=request.request_id,
-                    content_hash=content_hash,
-                    scope=request.scope,
-                )
+                existing = await self._duplicate_of(request, content_hash)
                 if existing:
                     return existing
                 document_id = request.document_id or str(uuid4())
@@ -429,11 +425,7 @@ class IngestionManager:
                 "synap.request_id": request.request_id or "",
             }):
                 content_hash = self._compute_content_hash(request.content)
-                existing = await self._idempotency.check(
-                    request_id=request.request_id,
-                    content_hash=content_hash,
-                    scope=request.scope,
-                )
+                existing = await self._duplicate_of(request, content_hash)
                 if existing:
                     set_current_span_attributes({
                         "synap.cache_hit": True,
@@ -454,11 +446,7 @@ class IngestionManager:
                     "synap.content_hash_prefix": content_hash[:12],
                 })
                 if not reserved:
-                    existing = await self._idempotency.check(
-                        request_id=request.request_id,
-                        content_hash=content_hash,
-                        scope=request.scope,
-                    )
+                    existing = await self._duplicate_of(request, content_hash)
                     if existing:
                         return existing
                     # Reservation held but not yet complete — proceed (rare race, idempotent outcome)
@@ -555,6 +543,38 @@ class IngestionManager:
             )
 
             return response
+
+    async def _duplicate_of(
+        self, request: IngestDocumentRequest, content_hash: str,
+    ) -> Optional[IngestResponse]:
+        """The ingestion this request repeats, with its current status, or None.
+
+        The stored response is the one the first send got back, `queued`. When
+        that ingestion has failed, or its status is gone, nothing was stored from
+        the text, so the entry is dropped and the request goes through as new.
+        Otherwise the caller gets the ingestion's current status rather than the
+        stored `queued`.
+        """
+        existing = await self._idempotency.check(
+            request_id=request.request_id,
+            content_hash=content_hash,
+            scope=request.scope,
+        )
+        if existing is None:
+            return None
+        current = await self._status.get(existing.ingestion_id)
+        if current is not None and current.status != IngestStatus.FAILED:
+            return current
+        await self._idempotency.forget(
+            existing.ingestion_id, request.request_id, content_hash, request.scope,
+        )
+        logger.info(
+            "ingestion_idempotency_released request_id=%s failed_ingestion_id=%s status=%s",
+            request.request_id,
+            existing.ingestion_id,
+            current.status.value if current is not None else "missing",
+        )
+        return None
 
     async def treat_for_storage(
         self, text: str, scope: Any, *, request_id: str
