@@ -58,6 +58,9 @@ import logging
 import re
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
+from uuid import UUID
+
+from redis.exceptions import WatchError
 
 logger = logging.getLogger(__name__)
 
@@ -183,6 +186,69 @@ async def _resent_as(redis: Any, item: Dict[str, Any]) -> Optional[str]:
     return str(holder)
 
 
+async def _requeue(redis: Any, key: str, item: Dict[str, Any], queue: str,
+                   payload: Dict[str, Any]) -> Optional[str]:
+    """Put a dead letter back on its queue, unless its text was sent again.
+
+    Returns None when re-queued, or the ingestion that now holds the text. One
+    WATCH transaction covers the text's idempotency entry and the item's status.
+    It moves the item from the dead-letter list to its queue and marks the
+    status `queued`, so a resend that arrives while it waits dedupes to it
+    instead of starting a second ingestion. A resend that got there first has
+    changed the entry, and the item stays where it is. The move is one
+    transaction, so a crash cannot drop or duplicate the item; LREM matches by
+    value because indices shift as the list changes.
+    """
+    from synap.cloud.agents.ingestion.models import (
+        IngestDocumentRequest, IngestResponse, IngestStatus,
+    )
+    from synap.cloud.application.ingestion.idempotency import (
+        IdempotencyChecker, normalized_content_hash,
+    )
+    from synap.cloud.application.ingestion.status import StatusTracker
+
+    entry = status_key = None
+    try:
+        ingestion_id = str(item["ingestion_id"])
+        status_key = (await StatusTracker(redis).status_keys(UUID(ingestion_id)))[0]
+        request = IngestDocumentRequest.model_validate(item["request"])
+        if isinstance(request.content, str):
+            entry = IdempotencyChecker(redis).content_key(
+                normalized_content_hash(request.content), request.scope)
+    except Exception:
+        ingestion_id = str(item.get("ingestion_id"))
+    raw_item = json.dumps(item) if not isinstance(item, str) else item
+
+    for _ in range(3):
+        async with redis.pipeline(transaction=True) as pipe:
+            try:
+                watched = [k for k in (entry, status_key) if k]
+                if watched:
+                    await pipe.watch(*watched)
+                if entry:
+                    held = await pipe.get(entry)
+                    if held in (b"processing", "processing"):
+                        return "(a send still in progress)"
+                    if held:
+                        holder = str(IngestResponse.model_validate_json(held).ingestion_id)
+                        if holder != ingestion_id:
+                            return holder
+                status_raw = await pipe.get(status_key) if status_key else None
+                pipe.multi()
+                pipe.lpush(queue, json.dumps(payload))
+                pipe.lrem(key, 1, raw_item)
+                if status_raw:
+                    queued = IngestResponse.model_validate_json(status_raw).model_copy(
+                        update={"status": IngestStatus.QUEUED, "error_message": None,
+                                "error_stage": None})
+                    pipe.setex(status_key, StatusTracker.STATUS_TTL, queued.model_dump_json())
+                await pipe.execute()
+                return None
+            except WatchError:
+                continue
+    return "(changed while re-queueing; run replay again)"
+
+
 async def replay(redis: Any, *, commit: bool = False, stage: Optional[str] = None,
                  client: Optional[str] = None, ingestion_id: Optional[str] = None,
                  include_terminal: bool = False) -> Dict[str, int]:
@@ -226,13 +292,11 @@ async def replay(redis: Any, *, commit: bool = False, stage: Optional[str] = Non
         payload["replay_count"] = replays + 1
         payload["replayed_at"] = datetime.now(timezone.utc).isoformat()
 
-        # Enqueue FIRST, remove second. The queues are LPUSH/RPOP, so a crash between
-        # the two leaves a duplicate rather than a loss, and the pipeline is
-        # idempotent on ingestion_id. Removing first would risk losing the only copy.
-        await redis.lpush(queue, json.dumps(payload))
-        # LREM by exact value rather than by index: indices shift as the list is
-        # modified, and another replay running concurrently would delete the wrong row.
-        await redis.lrem(key, 1, json.dumps(item) if not isinstance(item, str) else item)
+        holder = await _requeue(redis, key, item, queue, payload)
+        if holder is not None:
+            counts["skipped_superseded"] += 1
+            print("        -> SKIP: the same text was sent again as ingestion %s" % holder)
+            continue
         counts["replayed"] += 1
         print("        -> RE-ENQUEUED to %s (replay %d)" % (queue, replays + 1))
         logger.warning(

@@ -550,10 +550,10 @@ class IngestionManager:
         """The ingestion this request repeats, with its current status, or None.
 
         The stored response is the one the first send got back, `queued`. When
-        that ingestion has failed, or its status is gone, nothing was stored from
-        the text, so the entry is dropped and the request goes through as new.
-        Otherwise the caller gets the ingestion's current status rather than the
-        stored `queued`.
+        that ingestion failed before storing anything, the entry is dropped and
+        the request goes through as new. Otherwise the caller gets the
+        ingestion's current status, or the stored response when no status is
+        left, rather than the stored `queued`.
         """
         existing = await self._idempotency.check(
             request_id=request.request_id,
@@ -562,19 +562,17 @@ class IngestionManager:
         )
         if existing is None:
             return None
-        current = await self._status.get(existing.ingestion_id)
-        if current is not None and current.status != IngestStatus.FAILED:
-            return current
-        await self._idempotency.forget(
+        if await self._idempotency.release_failed(
             existing.ingestion_id, request.request_id, content_hash, request.scope,
-        )
-        logger.info(
-            "ingestion_idempotency_released request_id=%s failed_ingestion_id=%s status=%s",
-            request.request_id,
-            existing.ingestion_id,
-            current.status.value if current is not None else "missing",
-        )
-        return None
+            await self._status.status_keys(existing.ingestion_id),
+        ):
+            logger.info(
+                "ingestion_idempotency_released request_id=%s failed_ingestion_id=%s",
+                request.request_id,
+                existing.ingestion_id,
+            )
+            return None
+        return await self._status.get(existing.ingestion_id) or existing
 
     async def treat_for_storage(
         self, text: str, scope: Any, *, request_id: str
@@ -686,8 +684,10 @@ class IngestionManager:
                     error_message=str(e),
                 ))
 
-        succeeded = sum(1 for r in results if r.status == IngestStatus.QUEUED)
-        failed = len(results) - succeeded
+        # A resent document comes back with its current status (completed,
+        # processing), so count what failed rather than what was queued.
+        failed = sum(1 for r in results if r.status == IngestStatus.FAILED)
+        succeeded = len(results) - failed
 
         return IngestBatchResponse(
             request_id=request.request_id,
