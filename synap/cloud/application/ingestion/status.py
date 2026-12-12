@@ -82,6 +82,14 @@ class StatusTracker:
         )
         await self.create(ingestion_id, response)
 
+    async def status_keys(self, ingestion_id: UUID) -> List[str]:
+        """The status records that decide this ingestion's outcome: its chunks'
+        for a split document, its own otherwise."""
+        raw = await self._redis.get(self._children_key(ingestion_id))
+        if raw:
+            return [self._key(UUID(c)) for c in json.loads(raw)]
+        return [self._key(ingestion_id)]
+
     async def get(self, ingestion_id: UUID) -> Optional[IngestResponse]:
         """Get current status. For a split document, the chunks' combined status."""
         response = await self._get_own(ingestion_id)
