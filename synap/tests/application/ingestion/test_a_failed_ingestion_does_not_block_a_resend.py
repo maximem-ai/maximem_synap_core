@@ -195,6 +195,26 @@ class TestTheDedupeStillHolds:
         assert again.status == IngestStatus.QUEUED
 
     @pytest.mark.asyncio
+    async def test_for_a_resent_batch_and_still_counts_a_partly_failed_document(self, redis, status, scope):
+        from synap.cloud.agents.ingestion.models import IngestBatchRequest
+
+        manager = _split_manager(redis, status)
+        first = await manager.ingest_batch(IngestBatchRequest(
+            documents=[_send(scope, content=BIG)], scope=scope))
+        parent = first.document_results[0].ingestion_id
+        children = json.loads(await redis.get(f"ingestion:children:{parent}"))
+        await status.update(children[0], IngestStatus.COMPLETED, memories_created=1)
+        for child in children[1:]:
+            await _fail(status, child, stage="stage_4_organization")
+
+        again = await manager.ingest_batch(IngestBatchRequest(
+            documents=[_send(scope, content=BIG)], scope=scope))
+
+        assert again.document_results[0].status == IngestStatus.PARTIAL_SUCCESS
+        assert (again.succeeded, again.failed) == (0, 1)
+        assert again.status == IngestStatus.PARTIAL_SUCCESS
+
+    @pytest.mark.asyncio
     async def test_for_a_completed_ingestion_and_reports_its_current_status(self, manager, status, scope):
         first = await manager.ingest_document(_send(scope))
         await status.update(first.ingestion_id, IngestStatus.COMPLETED,

@@ -685,8 +685,11 @@ class IngestionManager:
                 ))
 
         # A resent document comes back with its current status (completed,
-        # processing), so count what failed rather than what was queued.
-        failed = sum(1 for r in results if r.status == IngestStatus.FAILED)
+        # processing), so count what failed rather than what was queued. A
+        # split document with some chunks failed (partial_success) still has
+        # text that was never stored, so it counts as failed.
+        failed = sum(1 for r in results
+                     if r.status in (IngestStatus.FAILED, IngestStatus.PARTIAL_SUCCESS))
         succeeded = len(results) - failed
 
         return IngestBatchResponse(
