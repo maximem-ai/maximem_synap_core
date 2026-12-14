@@ -2,12 +2,13 @@
 
 import hashlib
 from datetime import timedelta
-from typing import Optional, Union
+from typing import List, Optional, Union
 from uuid import UUID
 
 from redis.asyncio import Redis
+from redis.exceptions import WatchError
 
-from synap.cloud.agents.ingestion.models import IngestResponse, Scope
+from synap.cloud.agents.ingestion.models import IngestResponse, IngestStatus, PipelineStage, Scope
 
 
 def normalized_content_hash(content: Union[str, bytes]) -> str:
@@ -15,6 +16,35 @@ def normalized_content_hash(content: Union[str, bytes]) -> str:
     if isinstance(content, str):
         content = content.encode("utf-8")
     return hashlib.sha256(b" ".join(content.split())).hexdigest()
+
+
+# Stages that write nothing durable. Stage 4 writes the memory rows before its
+# knowledge-update step, which can still fail, so a failure there is not one of these.
+_PRE_STORAGE_STAGES = {
+    PipelineStage.STAGE_1_QUALIFICATION.value,
+    PipelineStage.STAGE_2_CATEGORIZATION.value,
+    PipelineStage.STAGE_3_EXTRACTION.value,
+}
+
+
+def _stored_response(raw) -> Optional[IngestResponse]:
+    if not raw or raw in (b"processing", "processing"):
+        return None
+    try:
+        return IngestResponse.model_validate_json(raw)
+    except Exception:
+        return None
+
+
+def _names(raw, ingestion_id: UUID) -> bool:
+    response = _stored_response(raw)
+    return response is not None and response.ingestion_id == ingestion_id
+
+
+def _failed_before_storage(raw) -> bool:
+    response = _stored_response(raw)
+    return (response is not None and response.status == IngestStatus.FAILED
+            and response.error_stage in _PRE_STORAGE_STAGES)
 
 
 class IdempotencyChecker:
@@ -102,6 +132,48 @@ class IdempotencyChecker:
             return IngestResponse.model_validate_json(cached).ingestion_id
         except Exception:
             return None
+
+    def content_key(self, content_hash: str, scope: Scope) -> str:
+        """The key the response for this text in this scope is stored under."""
+        return self._hash_key(content_hash, scope)
+
+    async def release_failed(
+        self,
+        ingestion_id: UUID,
+        request_id: str,
+        content_hash: str,
+        scope: Scope,
+        status_keys: List[str],
+    ) -> bool:
+        """Drop the stored responses for `ingestion_id` if it failed before storing anything.
+
+        Every status in `status_keys` (the chunks of a split document, or the
+        ingestion itself) must be `failed` at a stage before stage 4. Stage 4
+        writes the memory rows first, so a failure there can leave memories
+        behind and a fresh ingestion would store them twice; `replay` re-runs
+        those under the same ingestion id instead.
+
+        One WATCH transaction covers the statuses and both entries. A replay
+        that re-queues the ingestion, or a newer send that replaced an entry,
+        turns this into a no-op. Returns whether anything was released.
+        """
+        entry_keys = [f"idempotency:request:{request_id}", self._hash_key(content_hash, scope)]
+        async with self._redis.pipeline(transaction=True) as pipe:
+            try:
+                await pipe.watch(*status_keys, *entry_keys)
+                for key in status_keys:
+                    if not _failed_before_storage(await pipe.get(key)):
+                        return False
+                held = [k for k in entry_keys if _names(await pipe.get(k), ingestion_id)]
+                if not held:
+                    return False
+                pipe.multi()
+                for key in held:
+                    pipe.delete(key)
+                await pipe.execute()
+                return True
+            except WatchError:
+                return False
 
     async def try_reserve(
         self,
