@@ -1021,6 +1021,10 @@ def record_retrieval_fault(where: str, detail: object, outcome: str = "failed") 
 # A fault whose text starts with this prefix marks the response degraded and
 # keeps it out of the L1 cache (see _cache_bundle).
 _GRAPH_LIVENESS_FAULT = "graph liveness check"
+# Same contract for the vector arm (issue #19): every site that records a
+# vector-search fault uses this prefix, and _cache_result matches on the
+# constant — a failed vector arm reads less, so its bundle must not be cached.
+_VECTOR_SEARCH_FAULT = "vector search"
 _GRAPH_LIVENESS_FLAG = "SYNAP_GRAPH_SERVE_CHECKS_LIVENESS"
 
 
@@ -6677,7 +6681,7 @@ class RetrievalManager:
                                 # This arm's memories were not searched. Say so
                                 # in the response, not only here.
                                 record_retrieval_fault(
-                                    f"vector search (scope rung {task_idx})", res)
+                                    f"{_VECTOR_SEARCH_FAULT} (scope rung {task_idx})", res)
                             continue
                         if use_post_filter:
                             # task_idx 0 = customer-scope (apply full scope predicate)
@@ -6710,7 +6714,13 @@ class RetrievalManager:
                                         _rec["_synap_from_client_scope"] = True
                         all_search_results.extend(res)
                     postfilter_ms = (time.time() - _postfilter_start) * 1000
-                except Exception:
+                except Exception as _chain_exc:
+                    # The scope chain itself blew up (not a per-rung result).
+                    # The fallback below searches only the customer rung, so
+                    # this arm read less — record the fault or the partial
+                    # bundle ends up cached (issue #19).
+                    record_retrieval_fault(
+                        f"{_VECTOR_SEARCH_FAULT} (scope chain)", _chain_exc)
                     # Ultimate fallback: single customer-level query
                     try:
                         all_search_results = await self.vector.batch_search(
@@ -6762,6 +6772,11 @@ class RetrievalManager:
                     )
                     if isinstance(batch_results, Exception):
                         logger.warning(f"Vector search sub-task failed: {batch_results}")
+                        # This embedding's memories were not searched. Record the
+                        # fault so the bundle is treated as degraded (issue #19):
+                        # a partial answer must not be cached as a complete one.
+                        record_retrieval_fault(
+                            f"{_VECTOR_SEARCH_FAULT} (sub-task)", batch_results)
                         continue
 
                     total_raw_results += len(batch_results)
@@ -6921,6 +6936,12 @@ class RetrievalManager:
                 logger.error(
                     f"Direct similarity search failed: {e}, elapsed_ms={round(elapsed_ms, 1)}"
                 )
+                # A malformed vector row or an embedding failure lands here.
+                # The arm read less (possibly nothing), so the fault must be
+                # recorded or the partial bundle ends up cached as a complete
+                # one (issue #19).
+                record_retrieval_fault(
+                    f"{_VECTOR_SEARCH_FAULT} (direct search)", e)
                 _run_detached(
                     self._track_vector_queries(
                         scope=scope,
@@ -9942,8 +9963,13 @@ class RetrievalManager:
         # Faults are folded into the degradation level only after this write, so
         # a fetch that read less because the visibility policy was unknown would
         # otherwise be remembered, under this instance's key, for the full TTL.
+        # A failed vector arm reads less the same way: the bundle still carries
+        # the other arms' items, so without this check a partial answer is
+        # served from the cache for the full TTL (issue #19). Informational
+        # faults ("Temporal window filter", "Jev re-rank") do not read less and
+        # stay cacheable.
         if any(
-            f.startswith(("visibility policy", _GRAPH_LIVENESS_FAULT))
+            f.startswith(("visibility policy", _GRAPH_LIVENESS_FAULT, _VECTOR_SEARCH_FAULT))
             for f in (_RETRIEVAL_FAULTS.get() or [])
         ):
             degraded = True

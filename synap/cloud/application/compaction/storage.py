@@ -5,14 +5,18 @@ Implements dual-storage strategy per D6:
 - Redis: Hot cache for fast access (1 hour TTL)
 - Postgres: Persistent storage with versioning
 """
+import asyncio
 import json
 import logging
 import os
+import time
+from contextlib import asynccontextmanager, suppress
 from typing import Optional, List, Dict, Any
 from datetime import datetime, timedelta, timezone
 from uuid import UUID, uuid4
 
 import redis.asyncio as redis
+from redis.exceptions import WatchError
 from sqlalchemy import select, func, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -27,6 +31,51 @@ from .models import (
 
 logger = logging.getLogger(__name__)
 
+_CLEAR_OLDER_FAILURE = """
+local value = redis.call('GET', KEYS[1])
+if not value then return 0 end
+local ok, marker = pcall(cjson.decode, value)
+if not ok or type(marker) ~= 'table' then return 0 end
+-- Older markers without an integer timestamp expire by TTL; never delete one blindly.
+local failed_at = tonumber(marker.failed_at_epoch_us)
+if failed_at and failed_at <= tonumber(ARGV[1]) then
+    return redis.call('DEL', KEYS[1])
+end
+return 0
+"""
+
+
+def _epoch_microseconds(value: datetime) -> int:
+    """Use integer UTC time for ordering failure and success attempts."""
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    delta = value.astimezone(timezone.utc) - datetime(1970, 1, 1, tzinfo=timezone.utc)
+    return (delta.days * 86400 + delta.seconds) * 1_000_000 + delta.microseconds
+
+
+async def _compare_and_write(r, key: str, token: str, action: str, ttl_seconds: int = 0) -> bool:
+    """Atomically apply ``action`` to ``key`` only while ``token`` owns it.
+
+    Uses WATCH/MULTI (rather than a Lua script) so the check-and-write stays
+    atomic on any Redis backend, including the in-memory test double.
+    """
+    async with r.pipeline(transaction=True) as pipe:
+        while True:
+            try:
+                await pipe.watch(key)
+                if await pipe.get(key) != token:
+                    await pipe.unwatch()
+                    return False
+                pipe.multi()
+                if action == "delete":
+                    pipe.delete(key)
+                else:
+                    pipe.pexpire(key, int(ttl_seconds * 1000))
+                await pipe.execute()
+                return True
+            except WatchError:
+                continue  # key changed between watch and write: re-check
+
 
 class CompactionStorage:
     """
@@ -35,6 +84,10 @@ class CompactionStorage:
     - Redis: Hot cache for fast access (1 hour TTL)
     - Postgres: Persistent storage with versioning
     """
+
+    # Backoff between retries when a lock refresh hits a transient Redis
+    # error. Short on purpose: the retries must fit inside the lock TTL.
+    LOCK_RETRY_BACKOFF_SECONDS = 0.5
 
     def __init__(
         self,
@@ -177,27 +230,299 @@ class CompactionStorage:
         self,
         conversation_id: str,
         ttl_seconds: int = 120  # 2 minute timeout
-    ) -> bool:
-        """Atomically set compaction lock. Returns True if lock acquired, False if already held."""
+    ) -> Optional[str]:
+        """Atomically set compaction lock.
+
+        Returns the owning token when the lock is acquired, None when it is
+        already held. The token must be passed to ``clear_compaction_in_progress``
+        so an expired run cannot release another run's lock.
+        """
         conversation_id = coerce_conversation_id(conversation_id)
         try:
             r = await self._get_redis()
             key = f"compacting:{conversation_id}"
-            result = await r.set(key, "1", ex=ttl_seconds, nx=True)
-            return result is not None  # SET NX returns None if key already exists
+            token = uuid4().hex
+            result = await r.set(key, token, ex=ttl_seconds, nx=True)
+            return token if result else None  # SET NX returns None if key already exists
         except Exception as e:
             logger.warning(f"Redis lock set failed: {e}")
+            return None
+
+    async def refresh_compaction_lock(
+        self,
+        conversation_id: str,
+        token: str,
+        ttl_seconds: int = 120
+    ) -> bool:
+        """Extend the lock TTL only when ``token`` still owns it."""
+        conversation_id = coerce_conversation_id(conversation_id)
+        try:
+            return await self._refresh_compaction_lock_strict(
+                conversation_id, token, ttl_seconds
+            )
+        except Exception as e:
+            logger.warning(f"Redis lock refresh failed: {e}")
             return False
 
-    async def clear_compaction_in_progress(self, conversation_id: str):
-        """Clear compaction in progress flag."""
+    async def _refresh_compaction_lock_strict(
+        self,
+        conversation_id: str,
+        token: str,
+        ttl_seconds: int = 120
+    ) -> bool:
+        """Like ``refresh_compaction_lock`` but lets Redis errors raise.
+
+        The renewal loop needs the distinction the swallowing version hides:
+        ``False`` means the token is verifiably gone, while a raised error
+        means ownership is merely unknown (a transient Redis outage) and the
+        refresh can be retried before the TTL expires.
+        """
+        r = await self._get_redis()
+        key = f"compacting:{coerce_conversation_id(conversation_id)}"
+        return await _compare_and_write(r, key, token, "pexpire", ttl_seconds)
+
+    async def clear_compaction_in_progress(self, conversation_id: str, token: Optional[str] = None):
+        """Clear compaction in progress flag.
+
+        With a token, only deletes the lock when that token still owns it
+        (compare-and-delete), so a run whose lock expired mid-run cannot
+        release another run's lock. Without a token the delete is
+        unconditional (admin/cleanup paths).
+        """
         conversation_id = coerce_conversation_id(conversation_id)
         try:
             r = await self._get_redis()
             key = f"compacting:{conversation_id}"
-            await r.delete(key)
+            if token is None:
+                await r.delete(key)
+            else:
+                await _compare_and_write(r, key, token, "delete")
         except Exception as e:
             logger.warning(f"Redis lock clear failed: {e}")
+
+    async def set_compaction_failed(self, conversation_id: str, error: str) -> None:
+        """Record the most recent failure for one hour (best effort)."""
+        conversation_id = coerce_conversation_id(conversation_id)
+        try:
+            r = await self._get_redis()
+            failed_at = datetime.now(timezone.utc)
+            await r.setex(
+                f"compaction_failed:{conversation_id}",
+                3600,
+                json.dumps({
+                    "error_message": str(error),
+                    "failed_at": failed_at.isoformat(),
+                    "failed_at_epoch_us": _epoch_microseconds(failed_at),
+                }),
+            )
+        except Exception as e:
+            logger.warning(f"Redis failure marker write failed: {e}")
+
+    async def get_compaction_failure(self, conversation_id: str) -> Optional[Dict[str, Any]]:
+        """Return the most recent failure marker, if present."""
+        conversation_id = coerce_conversation_id(conversation_id)
+        try:
+            r = await self._get_redis()
+            data = await r.get(f"compaction_failed:{conversation_id}")
+            return json.loads(data) if data else None
+        except Exception as e:
+            logger.warning(f"Redis failure marker read failed: {e}")
+            return None
+
+    async def clear_compaction_failed(self, conversation_id: str, succeeded_at: datetime) -> None:
+        """Atomically clear only a failure older than this successful result."""
+        conversation_id = coerce_conversation_id(conversation_id)
+        try:
+            r = await self._get_redis()
+            await r.eval(
+                _CLEAR_OLDER_FAILURE,
+                1,
+                f"compaction_failed:{conversation_id}",
+                _epoch_microseconds(succeeded_at),
+            )
+        except Exception as e:
+            logger.warning(f"Redis failure marker clear failed: {e}")
+
+    @asynccontextmanager
+    async def compaction_lock(self, conversation_id: str, ttl_seconds: int = 120):
+        """Acquire the compaction lock, renew it while held, release on exit.
+
+        Yields the owning token, or None when the lock is held elsewhere.
+        Renewal keeps a slow compaction from losing the lock mid-run; the
+        token-scoped release keeps an expired run from deleting the next
+        run's lock.
+        """
+        token = await self.set_compaction_in_progress(conversation_id, ttl_seconds)
+        if not token:
+            yield None
+            return
+        renewal = asyncio.create_task(
+            self._renew_lock_loop(
+                conversation_id,
+                token,
+                ttl_seconds,
+                protected_task=asyncio.current_task(),
+            )
+        )
+        try:
+            yield token
+        finally:
+            renewal.cancel()
+            with suppress(asyncio.CancelledError):
+                await renewal
+            await self.clear_compaction_in_progress(conversation_id, token)
+
+    @asynccontextmanager
+    async def held_compaction_lock(self, conversation_id: str, token: Optional[str], ttl_seconds: int = 120):
+        """Renew an already-held lock and release it with its token on exit.
+
+        For the fire-and-forget paths where the lock is acquired in the
+        request handler and released in the spawned compaction task. A None
+        token (legacy caller that did not thread its token) skips renewal
+        and falls back to the unconditional release.
+        """
+        if not token:
+            try:
+                yield
+            finally:
+                await self.clear_compaction_in_progress(conversation_id)
+            return
+        renewal = asyncio.create_task(
+            self._renew_lock_loop(
+                conversation_id,
+                token,
+                ttl_seconds,
+                protected_task=asyncio.current_task(),
+            )
+        )
+        try:
+            yield
+        finally:
+            renewal.cancel()
+            with suppress(asyncio.CancelledError):
+                await renewal
+            await self.clear_compaction_in_progress(conversation_id, token)
+
+    async def _renew_lock_loop(
+        self,
+        conversation_id: str,
+        token: str,
+        ttl_seconds: int,
+        protected_task: Optional["asyncio.Task"] = None,
+    ):
+        """Refresh the lock TTL periodically until cancelled or lost.
+
+        A failed refresh used to mean "lost" — but a transient Redis error
+        (a brief outage, a dropped connection) fails the refresh exactly
+        like a token that was taken over, so one blip silently stopped
+        renewal while compaction kept running unprotected. Transient errors
+        are now retried on a short backoff until the TTL budget is spent;
+        when ownership still cannot be confirmed by then — or the token is
+        verifiably gone — renewal stops and the protected work is cancelled,
+        so nothing is written without holding the lock.
+        """
+        conversation_id = coerce_conversation_id(conversation_id)
+        interval = max(ttl_seconds / 3, 1)
+        # The monotonic time of the last confirmed refresh — the moment the
+        # TTL clock actually restarted. The retry budget below is measured
+        # from here, not from the first failure.
+        last_confirmed = time.monotonic()
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                renewed = await self._refresh_compaction_lock_strict(
+                    conversation_id, token, ttl_seconds
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.warning(
+                    f"Compaction lock refresh for {conversation_id} hit a "
+                    f"transient Redis error ({e}); retrying before the TTL expires"
+                )
+                if await self._retry_refresh_within_ttl(
+                    conversation_id,
+                    token,
+                    ttl_seconds,
+                    deadline=last_confirmed + ttl_seconds,
+                ):
+                    last_confirmed = time.monotonic()
+                    continue
+                renewed = False
+            if not renewed:
+                logger.warning(
+                    f"Compaction lock for {conversation_id} can no longer be "
+                    "confirmed as ours (expired and taken over, released, or "
+                    "unconfirmed after transient errors); aborting protected work"
+                )
+                await self._abort_protected_work(conversation_id, protected_task)
+                return
+            last_confirmed = time.monotonic()
+
+    async def _retry_refresh_within_ttl(
+        self, conversation_id: str, token: str, ttl_seconds: int, deadline: float
+    ) -> bool:
+        """Retry a failed refresh on a short backoff until the lock could expire.
+
+        ``deadline`` is the monotonic time the lock actually expires — the
+        last confirmed refresh plus the TTL — not "now plus the TTL": the
+        retries must never outlive the lock they are trying to save. Each
+        Redis attempt is bounded by the same deadline, so a hung call cannot
+        consume the remaining budget silently.
+
+        Returns True when ownership was re-confirmed (the lock refreshed),
+        False when the TTL would expire without a confirmation — the lock
+        cannot outlive the TTL without a renewal anyway, so past that point
+        ownership is unknowable and the holder must abort.
+        """
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            await asyncio.sleep(min(self.LOCK_RETRY_BACKOFF_SECONDS, remaining))
+            try:
+                # A strict refresh that returns False is definitive: Redis
+                # answered and the token is not ours. Only another error is
+                # worth retrying.
+                return await asyncio.wait_for(
+                    self._refresh_compaction_lock_strict(
+                        conversation_id, token, ttl_seconds
+                    ),
+                    timeout=deadline - time.monotonic(),
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                if time.monotonic() >= deadline:
+                    return False
+
+    async def _abort_protected_work(
+        self, conversation_id: str, protected_task: Optional["asyncio.Task"]
+    ) -> None:
+        """Cancel the compaction that ran under a lock we can no longer confirm."""
+        if protected_task is None or protected_task.done():
+            return
+        logger.error(
+            f"Cancelling compaction for {conversation_id}: its lock is no "
+            "longer confirmed as ours, so continuing could run concurrently "
+            "with another compaction"
+        )
+        await self._mark_lock_lost_failure(conversation_id)
+        protected_task.cancel()
+
+    async def _mark_lock_lost_failure(self, conversation_id: str) -> None:
+        """Best-effort failure marker for a run aborted on a lost lock.
+
+        Without it a cancelled run is invisible to status reporting: the
+        conversation reads as "in progress" until the lock TTL passes and
+        then as if nothing happened. The same ``compaction_failed`` key the
+        API paths write is used, so ``get_compaction_status()`` reports the
+        abort as a failed compaction.
+        """
+        await self.set_compaction_failed(
+            conversation_id,
+            "Compaction aborted: its lock could no longer be confirmed as ours",
+        )
 
     # ==========================================================================
     # Postgres Operations (Persistent Storage)

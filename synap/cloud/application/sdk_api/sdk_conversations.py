@@ -698,39 +698,48 @@ async def _run_transcript_compaction(
     user_id: Optional[str],
     customer_id: Optional[str],
     client_id: Optional[str],
+    lock_token: Optional[str] = None,
 ) -> None:
     """Body of the fire-and-forget summary compaction task.
 
     Caller must have ALREADY acquired the ``compacting:{cid}`` Redis lock
-    (manager.compact never touches it — every caller acquires/clears
-    explicitly). Mirrors sdk_compaction.compact_conversation's
-    ``_compact_async``: failure marker in Redis + finally-clear of the lock.
+    and pass its token here (manager.compact never touches it — every
+    caller acquires/clears explicitly). The token is renewed while the
+    compaction runs and released with it on exit, so a slow run can
+    neither lose the lock nor delete the next run's lock. Mirrors
+    sdk_compaction.compact_conversation's ``_compact_async``: failure
+    marker in Redis + lock release.
     """
     try:
         from synap.cloud.application.compaction import CompactionTriggerType
 
-        messages = await storage.load_conversation_messages(conversation_id)
-        if not messages:
-            logger.warning(
-                f"Transcript-push compaction: no messages found for "
-                f"{conversation_id}, skipping"
-            )
-            return
+        async with storage.held_compaction_lock(conversation_id, lock_token):
+            # Loaded inside the lock so every exit releases the owning token.
+            # The empty-messages early return used to run outside this block,
+            # leaving the lock held until TTL and blocking retries; a failed
+            # load left it held the same way.
+            messages = await storage.load_conversation_messages(conversation_id)
+            if not messages:
+                logger.warning(
+                    f"Transcript-push compaction: no messages found for "
+                    f"{conversation_id}, skipping"
+                )
+                return
 
-        # force=True is LOAD-BEARING: with force=False and no prior
-        # compaction, manager.compact overwrites the caller's trigger_type
-        # with its own detection (manager.py should_compact fallback) — the
-        # promotion guard's trigger_type signal would be lost.
-        result = await manager.compact(
-            conversation_id=conversation_id,
-            instance_id=instance_id,
-            messages=messages,
-            trigger_type=CompactionTriggerType.TRANSCRIPT_PUSH,
-            force=True,
-            user_id=user_id,
-            customer_id=customer_id,
-            client_id=client_id,
-        )
+            # force=True is LOAD-BEARING: with force=False and no prior
+            # compaction, manager.compact overwrites the caller's trigger_type
+            # with its own detection (manager.py should_compact fallback) — the
+            # promotion guard's trigger_type signal would be lost.
+            result = await manager.compact(
+                conversation_id=conversation_id,
+                instance_id=instance_id,
+                messages=messages,
+                trigger_type=CompactionTriggerType.TRANSCRIPT_PUSH,
+                force=True,
+                user_id=user_id,
+                customer_id=customer_id,
+                client_id=client_id,
+            )
         logger.info(
             f"Transcript-push compaction completed for {conversation_id}: "
             f"compression_ratio={result.metadata.compression_ratio:.2f}"
@@ -740,18 +749,7 @@ async def _run_transcript_compaction(
             f"Transcript-push compaction failed for {conversation_id}: {e}",
             exc_info=True,
         )
-        # Store failure in Redis so get_compaction_status() can report it
-        try:
-            r = await storage._get_redis()
-            failure_key = f"compaction_failed:{conversation_id}"
-            await r.setex(failure_key, 3600, json.dumps({
-                "error_message": str(e),
-                "failed_at": datetime.now(timezone.utc).isoformat(),
-            }))
-        except Exception:
-            pass  # Best-effort failure tracking
-    finally:
-        await storage.clear_compaction_in_progress(conversation_id)
+        await storage.set_compaction_failed(conversation_id, str(e))
 
 
 async def _kickoff_transcript_summary(
@@ -770,13 +768,15 @@ async def _kickoff_transcript_summary(
 
     manager = get_compaction_manager()
     storage = manager.storage
-    if not await storage.set_compaction_in_progress(coerced_cid):
+    lock_token = await storage.set_compaction_in_progress(coerced_cid)
+    if not lock_token:
         logger.debug(
             f"Transcript-push compaction lock not acquired for {coerced_cid}, skipping"
         )
         return "already_compacted"
     _spawn(_run_transcript_compaction(
         manager, storage, coerced_cid, instance_id, user_id, customer_id, client_id,
+        lock_token=lock_token,
     ))
     return "in_progress"
 
@@ -805,7 +805,8 @@ async def _retry_missing_summary_for_user(
         from synap.cloud.application.compaction import get_compaction_manager
         manager = get_compaction_manager()
         storage = manager.storage
-        if not await storage.set_compaction_in_progress(other_cid):
+        lock_token = await storage.set_compaction_in_progress(other_cid)
+        if not lock_token:
             return
         logger.info(
             f"Retrying missing transcript summary for {other_cid} "
@@ -814,6 +815,7 @@ async def _retry_missing_summary_for_user(
         _spawn(_run_transcript_compaction(
             manager, storage, other_cid, instance_id,
             other_user, other_customer, client_id,
+            lock_token=lock_token,
         ))
     except Exception as e:
         logger.warning(f"Transcript summary retry sweep failed (non-fatal): {e}")

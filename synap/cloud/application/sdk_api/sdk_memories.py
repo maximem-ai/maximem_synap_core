@@ -1048,9 +1048,27 @@ async def batch_create_memories(
         count=len(request.documents),
     )
     if not batch_rate.allowed:
+        log_rate_limited(auth, key_id=str(auth.credential_id),
+                         limit="ingestion", client_id=str(auth.client_id))
+        if batch_rate.oversize:
+            # A batch larger than the whole per-minute budget can never fit
+            # any window, so a 429 + Retry-After would send an SDK that
+            # retries on 429 into an infinite loop. Answer 413 with the
+            # limit in the detail: the client must split the batch.
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail=(
+                    f"Batch too large: max {ingestion_manager._rate_limiter._per_minute} "
+                    f"per request, received {len(request.documents)}, split the batch"
+                ),
+            )
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail=f"Daily quota exceeded. Remaining: {batch_rate.remaining_day}, requested: {len(request.documents)}",
+            detail=(
+                f"Rate limit exceeded. Remaining per minute: {batch_rate.remaining_minute}, "
+                f"remaining daily quota: {batch_rate.remaining_day}, "
+                f"requested: {len(request.documents)}"
+            ),
             headers={"Retry-After": str(batch_rate.retry_after)},
         )
 
@@ -1470,6 +1488,30 @@ async def update_memory(
         except Exception as e:
             logger.warning("memory_action UPDATE audit failed memory_id=%s (non-fatal): %s", memory_id, e)
 
+        # A delete that lands while the embedding and graph steps above run
+        # blanks this memory's audit rows before the insert above, which then
+        # puts the old and new text back. So check after writing: if the
+        # memory is gone, blank its rows again. Either the delete's scrub runs
+        # after this insert, or this check sees the row already deleted.
+        try:
+            still_there = await session.execute(
+                text("""
+                    SELECT 1 FROM memories
+                    WHERE id = CAST(:memory_id AS uuid)
+                      AND client_id = CAST(:client_id AS uuid)
+                """),
+                {"memory_id": memory_id, "client_id": client_uuid},
+            )
+            if still_there.fetchone() is None:
+                from synap.cloud.application.memory_forget.erase_copies import _scrub_actions
+                await _scrub_actions(session, scope, [memory_id])
+                await session.commit()
+        except Exception as e:
+            logger.error(
+                "Audit log cleanup after a concurrent delete FAILED for memory %s: "
+                "its text may be back in memory_actions: %s", memory_id, e,
+            )
+
     # Re-fetch updated row
     return await get_memory(memory_id, auth, session)
 
@@ -1589,8 +1631,10 @@ async def delete_memory(
     providers = get_cached_providers()
     scope = _scope_of_stored_row(auth, client_uuid, existing_row)
 
-    # Record the DELETE in memory_actions with the content we captured above;
-    # the memories row is gone now, so this is our only chance.
+    # Record the DELETE in memory_actions. That a delete happened, and to which
+    # memory, is the audit; the text is not. It used to be written here as
+    # previous_content, and the memory browser served it back after the
+    # delete, so deleting sensitive text did not delete it.
     if auth.correlation_id:
         try:
             from synap.cloud.agents.ingestion.storage.sqlalchemy_rdbms_wrapper import SQLAlchemyRDBMSWrapper
@@ -1601,7 +1645,7 @@ async def delete_memory(
                 action="DELETE",
                 memory_id=memory_id,
                 content=None,
-                previous_content=existing_row.content,
+                previous_content=None,
                 memory_type=existing_row.memory_type,
             )
         except Exception as e:
@@ -1611,6 +1655,23 @@ async def delete_memory(
     # is already gone, so failing the request now would be worse than
     # answering it: the caller is told instead, in the body.
     still_present_in: List[str] = []
+
+    # The memory's earlier audit rows (its CREATE, UPDATEs, and the rows that
+    # link it to a memory it replaced or was replaced by) still hold its text.
+    # Forget blanks them with this same step; delete, and retention expiry,
+    # which goes through this route, did not.
+    try:
+        from synap.cloud.application.memory_forget.erase_copies import _scrub_actions
+        await _scrub_actions(session, scope, [memory_id])
+        await session.commit()
+    except Exception as e:
+        # The cleanup steps below use this session too.
+        await session.rollback()
+        still_present_in.append("audit log")
+        logger.error(
+            "Audit log cleanup FAILED for memory %s: the memory is deleted but "
+            "its text is still in memory_actions: %s", memory_id, e,
+        )
     # The source document is shared, so "kept" is an ordinary outcome and not a
     # failure. It is reported separately from `still_present_in`, which means
     # something went wrong.

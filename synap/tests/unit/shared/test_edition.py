@@ -182,6 +182,35 @@ def test_core_health_is_not_ready_while_an_ingestion_worker_is_down(monkeypatch)
     assert asyncio.run(health()).status_code == 503
 
 
+def test_core_health_is_not_ready_while_a_background_worker_has_stopped(monkeypatch):
+    import json
+    import types
+    from synap.cloud.application import main
+    from synap.cloud.application.ingestion import startup
+    monkeypatch.setattr(ed, "waits_for_first_start", False)
+    monkeypatch.setattr(startup, "_start_failures", [])
+    monkeypatch.setattr(startup, "_running", True)
+    running, stopped = types.SimpleNamespace(done=lambda: False), types.SimpleNamespace(done=lambda: True)
+    monkeypatch.setattr(main, "_compaction_worker_task", stopped)
+    monkeypatch.setattr(main, "_retention_worker_task", running)
+    # Cloud answers ok whatever the workers did
+    monkeypatch.setattr(ed, "health_needs_ingestion", False)
+    assert asyncio.run(main.health()) == {"status": "ok", "edition": ed.name}
+    # Core says which worker, with 503
+    monkeypatch.setattr(ed, "health_needs_ingestion", True)
+    r = asyncio.run(main.health())
+    body = json.loads(r.body)
+    assert r.status_code == 503 and body["status"] == "not_ready"
+    assert "compaction" in body["reason"] and "retention" not in body["reason"]
+    # retention not started (switched off): not reported
+    monkeypatch.setattr(main, "_compaction_worker_task", running)
+    monkeypatch.setattr(main, "_retention_worker_task", None)
+    assert asyncio.run(main.health()) == {"status": "ok", "edition": ed.name}
+    # retention returned: not ready
+    monkeypatch.setattr(main, "_retention_worker_task", stopped)
+    assert "retention" in json.loads(asyncio.run(main.health()).body)["reason"]
+
+
 def test_only_core_waits_for_the_first_start():
     assert ed.resolve({}).waits_for_first_start is False
     assert ed.resolve({"SYNAP_EDITION": "core"}).waits_for_first_start is True

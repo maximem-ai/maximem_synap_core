@@ -171,10 +171,15 @@ async def _start_stage_workers(
     default_config = _get_default_maca_config()
 
     # --- Stage 1 Workers (configurable concurrency) ---
-    stage1_count = int(os.environ.get("STAGE1_WORKER_COUNT", "1"))
     try:
         from synap.cloud.agents.ingestion.pipeline.stage1_qualification import Stage1Qualifier
         from synap.cloud.agents.ingestion.workers.stage1_worker import Stage1Worker
+
+        # Same constant the workers' startup recovery reads: the live count
+        # and the recovery's retired-worker threshold can no longer drift.
+        stage1_count = int(os.environ.get(
+            Stage1Worker.WORKER_COUNT_ENV, str(Stage1Worker.DEFAULT_WORKER_COUNT)
+        ))
 
         for i in range(stage1_count):
             qualifier = Stage1Qualifier(config=default_config)
@@ -194,10 +199,15 @@ async def _start_stage_workers(
         _start_failures.append("Stage1Worker")
 
     # --- Stage 2+3 Workers (configurable concurrency) ---
-    stage23_count = int(os.environ.get("STAGE23_WORKER_COUNT", "3"))
     try:
         from synap.cloud.agents.ingestion.pipeline.stage3_extraction import Stage3Extractor
         from synap.cloud.agents.ingestion.workers.stage23_worker import Stage23Worker
+
+        # Same constant the workers' startup recovery reads: the live count
+        # and the recovery's retired-worker threshold can no longer drift.
+        stage23_count = int(os.environ.get(
+            Stage23Worker.WORKER_COUNT_ENV, str(Stage23Worker.DEFAULT_WORKER_COUNT)
+        ))
 
         # Cloud registers the provider-specific prompt variants. Core has one prompt pack.
         edition.call("ingestion_prompt_variants", os.environ.get("EVAL_PROVIDER", "openai").lower())
@@ -263,10 +273,15 @@ async def _start_stage_workers(
         _start_failures.append("Stage23Worker")
 
     # --- Stage 4 Workers (configurable concurrency) ---
-    stage4_count = int(os.environ.get("STAGE4_WORKER_COUNT", "2"))
     try:
         from synap.cloud.agents.ingestion.pipeline.stage4_organization import Stage4Organizer
         from synap.cloud.agents.ingestion.workers.stage4_worker import Stage4Worker
+
+        # Same constant the workers' startup recovery reads: the live count
+        # and the recovery's retired-worker threshold can no longer drift.
+        stage4_count = int(os.environ.get(
+            Stage4Worker.WORKER_COUNT_ENV, str(Stage4Worker.DEFAULT_WORKER_COUNT)
+        ))
 
         # Get graph_config for StorageCoordinator
         graph_config_dict = None

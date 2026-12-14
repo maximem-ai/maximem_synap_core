@@ -24,6 +24,7 @@ def _worker(pages, size=2):
     w._running = True
     w.storage = MagicMock()
     w.storage.get_unflushed_idle_conversations = AsyncMock(side_effect=list(pages) + [[]])
+    w.storage.is_compaction_in_progress = AsyncMock(return_value=False)
     w.storage.set_compaction_in_progress = AsyncMock(return_value=True)
     w.storage.clear_compaction_in_progress = AsyncMock()
     w.storage.get_latest = AsyncMock(return_value=None)

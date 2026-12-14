@@ -147,6 +147,63 @@ def _effective_scope_level(scope: "Scope", override: Optional[str] = None) -> st
     return override or getattr(scope, "scope_level", None) or "user"
 
 
+# Sentinel for writes made without a user identity. Anonymous writes used to
+# share the unscoped key with customer-level (shared) material, so an
+# anonymous re-ingest overwrote shared chunks in place. They now live under
+# their own key and carry this sentinel as their user_id metadata.
+ANONYMOUS_SCOPE_SENTINEL = "__ANONYMOUS_SCOPE__"
+
+
+def _chunk_scope_key(scope: "Scope") -> str:
+    """Identity prefix for deterministic chunk vector ids.
+
+    Chunks live in one collection per customer, and their ids are derived from
+    caller-supplied document ids, so two users of the same customer who both
+    ingest a document called "notes" would otherwise overwrite each other's
+    chunks. Prefixing the writer's user id keeps their chunks apart. A
+    customer-level write (the sentinel user) is shared material by definition
+    and keeps the unscoped key, so re-ingesting shared documents still
+    overwrites in place instead of piling up copies. A user-level write
+    without a user id (anonymous) gets its own sentinel key: without it, the
+    empty prefix would collide with the shared customer-level key and an
+    anonymous write would overwrite shared chunks.
+    """
+    level = _effective_scope_level(scope)
+    if level == "user":
+        if scope.user_id:
+            return str(scope.user_id)
+        return ANONYMOUS_SCOPE_SENTINEL
+    return ""
+
+
+def _reader_allowed_user_ids(scope: "Scope") -> Optional[List[str]]:
+    """The user_id values a reader of `scope` may match in a shared collection.
+
+    Chunks are written at the writer's level: a user-level write carries the
+    writer's user id in its metadata, a customer-level (shared) write carries
+    the customer sentinel, an anonymous write carries the anonymous sentinel.
+    A user-level reader sees their own rows plus the shared rows, and nothing
+    else. Without this filter, a fetch by source_document_id alone returned
+    every writer's chunks for that document, so one user's provenance
+    evidence could be served from another user's document of the same
+    customer.
+
+    Readers without a user identity are held to the same bar from the other
+    side: a customer-only or anonymous reader is limited to the shared rows
+    and must not read any individual user's chunks. A client-level reader
+    still sees the whole collection, as it always did: that level is the
+    tenant operator, not a party inside it.
+    """
+    level = _effective_scope_level(scope)
+    if level == "user":
+        if getattr(scope, "user_id", None):
+            return [str(scope.user_id), CUSTOMER_SCOPE_SENTINEL]
+        return [CUSTOMER_SCOPE_SENTINEL]
+    if level == "customer":
+        return [CUSTOMER_SCOPE_SENTINEL]
+    return None
+
+
 def _scope_metadata(scope: "Scope", scope_level: Optional[str] = None) -> Dict[str, Any]:
     """Build the scope-related metadata keys for a ChromaDB document.
 
@@ -878,6 +935,8 @@ class AsyncVectorWrapper:
         namespace = self._get_chunks_namespace(scope)
         documents = []
         chunk_ids = []
+        source_doc_ids = set()
+        sub_chunk_ids = set()
 
         for i, (chunk_text, embedding) in enumerate(zip(chunks, embeddings)):
             meta = chunk_metadata[i] if i < len(chunk_metadata) else {}
@@ -887,8 +946,18 @@ class AsyncVectorWrapper:
             # Deterministic ID: same source doc + chunk index always produces same ID.
             # Include sub_chunk_id if present (Stage 0 sub-chunks) to prevent
             # different sub-chunks of the same document from overwriting each other.
+            # The key is scoped to the identity of the writer: the chunks
+            # collection is shared per customer, so two users who ingest the
+            # same caller-supplied document_id must not overwrite each other's
+            # chunks. Customer-level (shared) writes keep the unscoped key so
+            # re-ingesting shared material still overwrites in place; anonymous
+            # writes get the anonymous sentinel so they cannot collide with the
+            # shared key either.
             sub_chunk_id = meta.get("sub_chunk_id", "")
             det_key = f"{source_doc_id}|{sub_chunk_id}|{chunk_index}" if sub_chunk_id else f"{source_doc_id}|{chunk_index}"
+            scope_key = _chunk_scope_key(scope)
+            if scope_key:
+                det_key = f"{scope_key}|{det_key}"
             det_id = hashlib.blake2b(det_key.encode(), digest_size=16).hexdigest()
 
             metadata = {
@@ -897,7 +966,18 @@ class AsyncVectorWrapper:
                 "chunk_index": chunk_index,
                 "total_chunks": meta.get("total_chunks", len(chunks)),
                 "created_at": meta.get("created_at", ""),
+                # Stage 0 sub-chunks carry their request id so the stale-row
+                # retirement below can tell one sub-chunk's rows from another
+                # writer's sub-chunks of the same document. Plain writes store
+                # the empty string, matching rows written before this key
+                # existed.
+                "sub_chunk_id": sub_chunk_id,
             }
+            if scope_key == ANONYMOUS_SCOPE_SENTINEL:
+                # _scope_metadata omits user_id when the scope has none; the
+                # anonymous sentinel is this row's writer identity, so the
+                # stale-row retirement below can match it.
+                metadata["user_id"] = ANONYMOUS_SCOPE_SENTINEL
 
             doc = VectorDocument(
                 id=det_id,
@@ -907,6 +987,8 @@ class AsyncVectorWrapper:
             )
             documents.append(doc)
             chunk_ids.append(det_id)
+            source_doc_ids.add(source_doc_id)
+            sub_chunk_ids.add(sub_chunk_id)
 
         if documents:
             await _run_chroma(
@@ -914,8 +996,104 @@ class AsyncVectorWrapper:
                 namespace,
                 documents
             )
+            await self._retire_stale_chunk_rows(
+                scope, namespace, sorted(source_doc_ids), set(chunk_ids),
+                sub_chunk_ids,
+            )
 
         return chunk_ids
+
+    async def _retire_stale_chunk_rows(
+        self,
+        scope: Scope,
+        namespace: str,
+        source_doc_ids: List[str],
+        keep_ids: set,
+        sub_chunk_ids: set,
+    ) -> None:
+        """Delete this writer's own stale rows for the re-ingested documents.
+
+        The deterministic chunk key covers only the chunk indexes of the
+        current write. A document re-ingested with fewer chunks than before —
+        a 3-chunk document re-ingested as 1 — would leave the writer's old
+        rows for the dropped indexes serving outdated text next to the new
+        one. The same staleness affects pre-scoping rows: chunk ids gained a
+        writer prefix when the cross-user overwrite was fixed, and a legacy
+        unscoped row keeps serving next to the new prefixed one.
+
+        So after the fresh rows are written, every row for these documents
+        whose user_id matches this writer's identity — the writer's user id,
+        the shared sentinel for customer-level writes, the anonymous sentinel
+        for anonymous writes — and whose id is not one of the fresh rows is
+        removed. Rows belonging to another writer are never touched: a writer
+        only ever retires its own rows, and a writer who never re-ingests
+        keeps its rows until it does, or until the collection is migrated by
+        re-ingesting its documents.
+
+        Retirement is scoped to the current write's sub-chunks. Stage 0
+        splits a long document into sub-chunks that share one
+        source_document_id and arrive as separate upsert_chunks_batch calls;
+        a plain per-document retirement would delete the sibling sub-chunks
+        another call just wrote. Each row stores the sub_chunk_id it was
+        written under, and only rows written under one of the current
+        write's sub-chunk ids (the empty string for plain whole-document
+        writes) are retired. A whole-document re-ingest therefore no longer
+        cleans up rows left by an earlier sub-chunked ingest of the same
+        document; those wait until the same sub-chunk is re-ingested.
+
+        The lookup pages by delete: one plain-equality fetch per document
+        per round (the in-memory fallback matcher skips `$` operators, and
+        an ignored filter here would widen the delete set to the writer's
+        rows for every document), stale rows removed, then a fresh fetch,
+        until a round retires nothing, the page comes back short, or the
+        per-document round bound is hit. This bounds the work per write
+        instead of the old single capped fetch
+        that could never clear more rows than one page holds. Running after
+        the upsert keeps cleanup best-effort — the new rows are already
+        written, so a failed pass leaves a duplicate, not a loss.
+        """
+        writer_id = _chunk_scope_key(scope) or CUSTOMER_SCOPE_SENTINEL
+        removed = 0
+        # A delete that silently no-ops would otherwise turn the paging loop
+        # below into a spin; bound the rounds per document. A healthy store
+        # converges in (stale rows / page size) + 1 rounds, far under this.
+        max_paging_rounds = 100
+        try:
+            for doc_id in source_doc_ids:
+                for _ in range(max_paging_rounds):
+                    found = await _run_chroma(
+                        self._provider.get_all,
+                        namespace,
+                        {"source_document_id": doc_id},
+                        1000,
+                    )
+                    rows = found or []
+                    stale = [
+                        d.id
+                        for d in rows
+                        if getattr(d, "id", None)
+                        and d.id not in keep_ids
+                        and (getattr(d, "metadata", None) or {}).get("user_id") == writer_id
+                        and (getattr(d, "metadata", None) or {}).get("sub_chunk_id", "") in sub_chunk_ids
+                    ]
+                    if not stale:
+                        break
+                    await _run_chroma(self._provider.delete, namespace, stale)
+                    removed += len(stale)
+                    if len(rows) < 1000:
+                        # The page came back short: everything this fetch
+                        # could see has been examined.
+                        break
+        except Exception as e:
+            # Cleanup is best-effort: the new rows are already written, and a
+            # failed retirement leaves a duplicate, not a loss.
+            logger.debug("stale chunk cleanup failed: %s", e)
+            return
+        if removed:
+            logger.info(
+                "stale_chunk_rows_retired namespace=%s writer=%s count=%d",
+                namespace, writer_id, removed,
+            )
 
     async def upsert_questions_batch(
         self,
@@ -1420,6 +1598,29 @@ class AsyncVectorWrapper:
                 out["chunks_kept_shared"] = len(kept_ids)
         return out
 
+    async def _get_all_across_writers(
+        self,
+        namespace: str,
+        base_filters: Dict[str, Any],
+        allowed_user_ids: List[str],
+        limit: int,
+    ) -> List[VectorDocument]:
+        """Read `base_filters` rows for each allowed user_id value, merged.
+
+        Two plain equality fetches instead of one `$or` clause: the in-memory
+        fallback matcher skips `$` operators, so an `$or` clause would be
+        enforced by the real store and silently ignored by the fallback. Two
+        equality reads behave identically on every backend.
+        """
+        rows: List[VectorDocument] = []
+        for user_value in allowed_user_ids:
+            filters = dict(base_filters)
+            filters["user_id"] = user_value
+            found = await _run_chroma(self._provider.get_all, namespace, filters, limit)
+            if found:
+                rows.extend(found)
+        return rows
+
     async def get_chunks_by_document_id(
         self,
         scope: Scope,
@@ -1430,6 +1631,11 @@ class AsyncVectorWrapper:
 
         Uses ChromaDB's get_all() with where filter — no embedding needed.
         Returns chunks ordered by chunk_index for coherent reading.
+
+        The read is scoped to the reader: a user-level reader sees only the
+        chunks written at their user level plus shared (customer-level)
+        chunks, so one user's provenance is never served from another user's
+        document. See `_reader_allowed_user_ids`.
 
         Args:
             scope: Tenant scope (used to derive chunks collection namespace)
@@ -1443,12 +1649,21 @@ class AsyncVectorWrapper:
         namespace = self._get_chunks_namespace(scope)
 
         try:
-            documents = await _run_chroma(
-                self._provider.get_all,
-                namespace,
-                {"source_document_id": source_document_id},
-                limit,
-            )
+            allowed_users = _reader_allowed_user_ids(scope)
+            if allowed_users is None:
+                documents = await _run_chroma(
+                    self._provider.get_all,
+                    namespace,
+                    {"source_document_id": source_document_id},
+                    limit,
+                )
+            else:
+                documents = await self._get_all_across_writers(
+                    namespace,
+                    {"source_document_id": source_document_id},
+                    allowed_users,
+                    limit,
+                )
         except Exception as e:
             # Collection may not exist if SKIP_CHUNK_EMBEDDING was always true
             logger.debug(
@@ -1467,6 +1682,12 @@ class AsyncVectorWrapper:
             if doc.content
         ]
         results.sort(key=lambda r: r.get("metadata", {}).get("chunk_index", 0))
+
+        # Cap at the caller's limit. The across-writers path fetches `limit`
+        # rows per allowed user, so the merged result can exceed it; the
+        # caller asked for a cap, not a per-writer allowance.
+        if limit is not None and len(results) > limit:
+            del results[limit:]
 
         return results
 
@@ -1492,15 +1713,31 @@ class AsyncVectorWrapper:
 
         Returns the number of chunks removed, so the caller can tell a client
         what actually happened rather than assuming.
+
+        The purge is scoped to the deleting user, mirroring the read scope:
+        a user-level delete removes that user's own rows plus the shared
+        (customer-level) rows for the document, a customer-only or anonymous
+        delete removes shared rows only, and a client-level delete removes
+        everything for the document, as before. Without this, one user's
+        delete purged every user's chunks for the same document id.
         """
         namespace = self._get_chunks_namespace(scope)
         try:
-            documents = await _run_chroma(
-                self._provider.get_all,
-                namespace,
-                {"source_document_id": source_document_id},
-                1000,
-            )
+            allowed_users = _reader_allowed_user_ids(scope)
+            if allowed_users is None:
+                documents = await _run_chroma(
+                    self._provider.get_all,
+                    namespace,
+                    {"source_document_id": source_document_id},
+                    1000,
+                )
+            else:
+                documents = await self._get_all_across_writers(
+                    namespace,
+                    {"source_document_id": source_document_id},
+                    allowed_users,
+                    1000,
+                )
         except Exception as e:
             # The collection legitimately may not exist, when chunk embedding
             # was switched off for this client. Nothing to remove is not a
@@ -1551,12 +1788,21 @@ class AsyncVectorWrapper:
         want = limit_per_document * len(source_document_ids)
 
         try:
-            documents = await _run_chroma(
-                self._provider.get_all,
-                namespace,
-                {"source_document_id": {"$in": list(source_document_ids)}},
-                want,
-            )
+            allowed_users = _reader_allowed_user_ids(scope)
+            if allowed_users is None:
+                documents = await _run_chroma(
+                    self._provider.get_all,
+                    namespace,
+                    {"source_document_id": {"$in": list(source_document_ids)}},
+                    want,
+                )
+            else:
+                documents = await self._get_all_across_writers(
+                    namespace,
+                    {"source_document_id": {"$in": list(source_document_ids)}},
+                    allowed_users,
+                    want,
+                )
         except Exception as e:
             logger.debug("get_chunks_by_document_ids batched read failed: %s", e)
             documents = None

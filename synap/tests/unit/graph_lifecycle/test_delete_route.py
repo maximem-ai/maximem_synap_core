@@ -35,20 +35,28 @@ class FakeResult:
 
 
 class FakeSession:
-    def __init__(self, row):
+    def __init__(self, row, fail_on=None):
         self.row = row
         self.sql = []
+        self.calls = []  # (sql, params, commits before it)
         self.commits = 0
+        self.fail_on = fail_on
 
     async def execute(self, stmt, params=None):
         sql = str(stmt)
         self.sql.append(sql)
+        self.calls.append((sql, params, self.commits))
+        if self.fail_on and self.fail_on in sql:
+            raise RuntimeError("database unavailable")
         if "SELECT content, memory_type" in sql:
             return FakeResult(self.row)
         return FakeResult(None, 0)
 
     async def commit(self):
         self.commits += 1
+
+    async def rollback(self):
+        self.rollbacks = getattr(self, "rollbacks", 0) + 1
 
 
 class FakeLifecycle:
@@ -313,3 +321,153 @@ async def test_real_service_erases_only_in_the_callers_write_graph(wired, monkey
     answer = await sdk_memories.delete_memory(str(uuid.uuid4()), _auth(), FakeSession(None),
                                               customer_id="acme", user_id="u1")
     assert answer.kind == "relationship" and answer.graph_released.edges_deleted == 1
+
+
+# Issue #11: a deleted memory's text must not stay in the audit log, where the
+# memory browser serves it. Forget already blanks these rows; delete (and
+# retention, which goes through this route) did not.
+
+def _audit_scrubs(session, memory_id):
+    return [(sql, params, commits) for sql, params, commits in session.calls
+            if "UPDATE memory_actions" in sql and memory_id in (params or {}).get("ids", [])]
+
+
+async def test_delete_blanks_the_memorys_text_in_the_audit_log(wired):
+    mid = str(uuid.uuid4())
+    session = FakeSession(_row())
+
+    answer = await sdk_memories.delete_memory(mid, _auth(), session)
+
+    scrubs = _audit_scrubs(session, mid)
+    assert len(scrubs) == 1
+    sql, params, commits_before = scrubs[0]
+    assert "content = NULL" in sql and "previous_content = NULL" in sql
+    # Committed: a later commit than the one the scrub ran after.
+    assert session.commits > commits_before
+    assert answer.fully_removed is True
+
+
+async def test_the_delete_audit_row_does_not_keep_the_text(wired, monkeypatch):
+    from synap.cloud.agents.ingestion.storage import sqlalchemy_rdbms_wrapper as wrapper
+    written = []
+
+    async def capture(self, **kwargs):
+        written.append(kwargs)
+
+    monkeypatch.setattr(wrapper.SQLAlchemyRDBMSWrapper, "insert_memory_action", capture)
+    auth = SDKAuthContext(client_id=str(uuid.uuid4()), instance_id="inst_x",
+                          credential_id=uuid.uuid4(), correlation_id="req-1")
+
+    await sdk_memories.delete_memory(str(uuid.uuid4()), auth, FakeSession(_row()))
+
+    assert [w["action"] for w in written] == ["DELETE"]
+    assert written[0]["previous_content"] is None
+    assert written[0]["content"] is None
+    assert "I work at Acme Corp" not in repr(written)
+
+
+async def test_a_failed_audit_scrub_is_reported_not_hidden(wired):
+    session = FakeSession(_row(), fail_on="UPDATE memory_actions")
+
+    answer = await sdk_memories.delete_memory(str(uuid.uuid4()), _auth(), session)
+
+    assert "audit log" in answer.still_present_in
+    assert answer.fully_removed is False
+    # The session is usable again for the cleanup steps after it.
+    assert session.rollbacks == 1
+
+
+class _Rows:
+    """`memories` and `memory_actions` for one memory, shared by the PATCH and
+    DELETE sessions below so their statements interleave on the same rows."""
+
+    def __init__(self, memory_id):
+        self.memories = {memory_id}
+        self.audit = [dict(action="CREATE", memory_id=memory_id, replaced_by=None,
+                           content="I work at Acme Corp", previous_content=None)]
+
+    def text_of(self, memory_id):
+        return [(r["content"], r["previous_content"]) for r in self.audit
+                if memory_id in (r["memory_id"], r["replaced_by"])
+                and (r["content"] or r["previous_content"])]
+
+
+class _RowsSession(FakeSession):
+    def __init__(self, rows, row):
+        super().__init__(row)
+        self.rows = rows
+
+    async def execute(self, stmt, params=None):
+        sql, params = str(stmt), params or {}
+        self.sql.append(sql)
+        self.calls.append((sql, params, self.commits))
+        mid = params.get("memory_id")
+        if "SELECT content, customer_id" in sql or "SELECT content, memory_type" in sql:
+            return FakeResult(self.row if mid in self.rows.memories else None)
+        if "SELECT 1 FROM memories" in sql:
+            return FakeResult(object() if mid in self.rows.memories else None)
+        if "DELETE FROM memories" in sql:
+            self.rows.memories.discard(mid)
+        if "UPDATE memory_actions" in sql:
+            ids = set(params["ids"])
+            for r in self.rows.audit:
+                if r["memory_id"] in ids or r["replaced_by"] in ids:
+                    r["content"] = r["previous_content"] = None
+        return FakeResult(None, 0)
+
+
+def _patch_setup(wired, monkeypatch, rows):
+    from synap.cloud.agents.ingestion.storage import sqlalchemy_rdbms_wrapper as wrapper
+
+    async def write_audit(self, **kw):
+        rows.audit.append(dict(action=kw["action"], memory_id=kw["memory_id"],
+                               replaced_by=kw.get("replaced_by_memory_id"),
+                               content=kw["content"], previous_content=kw["previous_content"]))
+
+    async def fake_get(memory_id, auth, session):
+        return {"id": memory_id}
+
+    monkeypatch.setattr(wrapper.SQLAlchemyRDBMSWrapper, "insert_memory_action", write_audit)
+    monkeypatch.setattr(sdk_memories, "get_memory", fake_get)
+    row = SimpleNamespace(content="I work at Acme Corp", memory_type="fact", confidence=0.9,
+                          category=None, subcategory=None, source_document_id=None,
+                          customer_id=uuid.uuid4(), user_id=uuid.uuid4())
+    auth = SDKAuthContext(client_id=str(uuid.uuid4()), instance_id="inst_x",
+                          credential_id=uuid.uuid4(), correlation_id="req-1")
+    req = sdk_memories.UpdateMemoryRequest(document="I now work at Globex",
+                                           merge_strategy="replace")
+    return row, auth, req
+
+
+async def test_a_delete_during_a_patch_leaves_no_text_in_the_audit_log(wired, monkeypatch):
+    # PATCH commits the edit, then spends time on embeddings and the graph,
+    # then writes its UPDATE row with the old and new text. A delete that
+    # finishes in that window has already blanked the rows it could see.
+    mid = str(uuid.uuid4())
+    rows = _Rows(mid)
+    row, auth, req = _patch_setup(wired, monkeypatch, rows)
+    graph_step = wired.lifecycle.release
+
+    async def slow_graph_step(scope, memory_ids, *, mode, reason, **kw):
+        if mode == "retire":  # the PATCH's graph step: the delete lands here
+            answer = await sdk_memories.delete_memory(mid, auth, _RowsSession(rows, row))
+            assert answer.fully_removed is True
+        return await graph_step(scope, memory_ids, mode=mode, reason=reason, **kw)
+
+    monkeypatch.setattr(wired.lifecycle, "release", slow_graph_step)
+
+    await sdk_memories.update_memory(mid, req, auth, _RowsSession(rows, row))
+
+    assert rows.memories == set()
+    assert [r["action"] for r in rows.audit] == ["CREATE", "DELETE", "UPDATE"]
+    assert rows.text_of(mid) == []
+
+
+async def test_a_patch_with_no_delete_keeps_its_audit_text(wired, monkeypatch):
+    mid = str(uuid.uuid4())
+    rows = _Rows(mid)
+    row, auth, req = _patch_setup(wired, monkeypatch, rows)
+
+    await sdk_memories.update_memory(mid, req, auth, _RowsSession(rows, row))
+
+    assert ("I now work at Globex", "I work at Acme Corp") in rows.text_of(mid)

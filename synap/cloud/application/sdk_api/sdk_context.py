@@ -2076,12 +2076,7 @@ _summary_redis_singleton = None
 
 
 async def _get_summary_redis():
-    """Lazily create the Redis client used to read compaction failure markers.
-
-    Mirrors CompactionStorage._get_redis (same REDIS_URL, decode_responses=True)
-    so the ``compaction_failed:{cid}`` key written by the compaction path
-    (sdk_compaction.py:661-670) is read back verbatim.
-    """
+    """Lazily create the Redis client used to read compaction failure markers."""
     global _summary_redis_singleton
     if _summary_redis_singleton is None:
         import os
@@ -2094,11 +2089,15 @@ async def _get_summary_redis():
 
 
 async def _has_compaction_failed_marker(redis_client, conversation_id: str) -> bool:
-    """True iff a ``compaction_failed:{cid}`` marker exists (spec §4.1/§6.3)."""
+    """Read the failure marker through CompactionStorage's ID normalization."""
     try:
+        from synap.cloud.application.compaction.storage import CompactionStorage
+
         if redis_client is None:
             redis_client = await _get_summary_redis()
-        return bool(await redis_client.get(f"compaction_failed:{conversation_id}"))
+        storage = CompactionStorage()
+        storage._redis = redis_client
+        return await storage.get_compaction_failure(conversation_id) is not None
     except Exception:  # pragma: no cover - Redis best-effort, never fails a read
         return False
 

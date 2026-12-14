@@ -112,7 +112,12 @@ class PriorityQueueRouter:
             client_id = clients[idx]
             queue_name = f"{self.QUEUE_PREFIX}:{priority.value}:{client_id}"
 
-            raw = await self._redis.rpop(queue_name)
+            # Atomic move: the item is either still on the client queue or
+            # already on the stage-1 queue. The old rpop-then-lpush pair lost
+            # anything that crashed in between.
+            raw = await self._redis.lmove(
+                queue_name, self.STAGE1_QUEUE, src="RIGHT", dest="LEFT",
+            )
             if raw is not None:
                 # Advance cursor past this client
                 self._cursors[cursor_key] = (idx + 1) % max(len(clients), 1)
@@ -140,6 +145,9 @@ class PriorityQueueRouter:
                 for priority in self.PRIORITIES:
                     payload = await self._dequeue_round_robin(priority)
                     if payload is not None:
+                        # The payload is already on the stage-1 queue (the
+                        # dequeue above is an atomic LMOVE). Parse it only for
+                        # the routing log line.
                         try:
                             parsed = json.loads(payload)
                             ingestion_id = parsed.get("ingestion_id")
@@ -148,16 +156,24 @@ class PriorityQueueRouter:
                             ingestion_id = None
                             client_id = None
 
+                        # One length read for both the span and the log
+                        # line — two LLENs per routed item doubled the
+                        # round trips for nothing.
+                        stage1_len = await self._redis.llen(self.STAGE1_QUEUE)
+
                         async with start_span("ingestion.router", {
                             "synap.ingestion_id": ingestion_id or "",
                             "synap.source_priority": priority.value,
                             "synap.client_id": client_id or "",
                         }):
+                            # Keep the enqueue_stage1 span: dashboards and
+                            # traces key on it as the router→stage1 hop,
+                            # even though the enqueue itself is now the
+                            # atomic LMOVE in the dequeue above.
                             async with start_span("ingestion.router.enqueue_stage1", {
                                 "synap.ingestion_id": ingestion_id or "",
                                 "synap.destination_queue": self.STAGE1_QUEUE,
                             }):
-                                stage1_len = await self._redis.lpush(self.STAGE1_QUEUE, payload)
                                 set_current_span_attributes({
                                     "synap.stage1_queue_length": stage1_len,
                                 })

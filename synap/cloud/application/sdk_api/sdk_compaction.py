@@ -7,7 +7,6 @@ Provides endpoints for triggering and retrieving compacted conversation context:
 """
 
 import asyncio
-import json as _json
 import logging
 import uuid as _uuid
 from datetime import datetime, timezone
@@ -259,7 +258,8 @@ async def compact_conversation(
                 detail="Conversation not found or access denied",
             )
 
-        # 2. Check if compaction already in progress
+        # 2. Fast pre-check (the atomic SET NX below is the real gate; this
+        #    only avoids loading messages when the lock is clearly held)
         if await _storage.is_compaction_in_progress(request.conversation_id):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -288,21 +288,28 @@ async def compact_conversation(
             conversation_id=request.conversation_id, user_id=user_id
         ) is None
 
-        # Set compaction in progress flag
-        await _storage.set_compaction_in_progress(request.conversation_id)
+        # Atomically acquire the compaction lock; a concurrent request that
+        # passed the pre-check above still cannot double-acquire here.
+        lock_token = await _storage.set_compaction_in_progress(request.conversation_id)
+        if not lock_token:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Compaction already in progress for this conversation",
+            )
 
         # Fire async task
         async def _compact_async():
             try:
-                result = await manager.compact(
-                    conversation_id=request.conversation_id,
-                    instance_id=auth.instance_id,
-                    messages=messages,
-                    trigger_type=CompactionTriggerType.MANUAL_API,
-                    force=request.force or first,
-                    strategy=request.strategy,
-                    target_tokens=request.target_tokens,
-                )
+                async with _storage.held_compaction_lock(request.conversation_id, lock_token):
+                    result = await manager.compact(
+                        conversation_id=request.conversation_id,
+                        instance_id=auth.instance_id,
+                        messages=messages,
+                        trigger_type=CompactionTriggerType.MANUAL_API,
+                        force=request.force or first,
+                        strategy=request.strategy,
+                        target_tokens=request.target_tokens,
+                    )
                 logger.info(
                     f"Compaction completed for {request.conversation_id}: "
                     f"compression_ratio={result.metadata.compression_ratio:.2f}"
@@ -312,19 +319,7 @@ async def compact_conversation(
                     f"Compaction failed for {request.conversation_id}: {e}",
                     exc_info=True,
                 )
-                # Store failure in Redis so get_compaction_status() can report it
-                try:
-                    r = await _storage._get_redis()
-                    failure_key = f"compaction_failed:{request.conversation_id}"
-                    await r.setex(failure_key, 3600, _json.dumps({
-                        "error_message": str(e),
-                        "failed_at": datetime.now(timezone.utc).isoformat(),
-                    }))
-                except Exception:
-                    pass  # Best-effort failure tracking
-            finally:
-                # Clear in-progress flag
-                await _storage.clear_compaction_in_progress(request.conversation_id)
+                await _storage.set_compaction_failed(request.conversation_id, str(e))
 
         asyncio.create_task(_compact_async())
 
@@ -766,6 +761,29 @@ async def get_compaction_status(
             user_id=user_id,
         )
 
+        failure = await _storage.get_compaction_failure(conversation_id)
+        failed_after_latest = False
+        if failure and compacted:
+            try:
+                failed_at = datetime.fromisoformat(failure["failed_at"])
+                created_at = compacted.metadata.created_at
+                if failed_at.tzinfo is None:
+                    failed_at = failed_at.replace(tzinfo=timezone.utc)
+                if created_at.tzinfo is None:
+                    created_at = created_at.replace(tzinfo=timezone.utc)
+                failed_after_latest = failed_at > created_at
+            except (KeyError, TypeError, ValueError):
+                pass
+
+        if failed_after_latest:
+            return CompactionStatusResponse(
+                conversation_id=conversation_id,
+                status="failed",
+                error_message=failure.get("error_message"),
+                latest_version=compacted.metadata.version,
+                latest_created_at=compacted.metadata.created_at,
+            )
+
         if compacted:
             return CompactionStatusResponse(
                 conversation_id=conversation_id,
@@ -779,19 +797,12 @@ async def get_compaction_status(
             )
 
         # 4. Check if last compaction failed
-        try:
-            r = await _storage._get_redis()
-            failure_key = f"compaction_failed:{conversation_id}"
-            failure_data = await r.get(failure_key)
-            if failure_data:
-                failure = _json.loads(failure_data)
-                return CompactionStatusResponse(
-                    conversation_id=conversation_id,
-                    status="failed",
-                    error_message=failure.get("error_message"),
-                )
-        except Exception:
-            pass  # Fall through to not_started
+        if failure:
+            return CompactionStatusResponse(
+                conversation_id=conversation_id,
+                status="failed",
+                error_message=failure.get("error_message"),
+            )
 
         # 5. No compaction found
         return CompactionStatusResponse(

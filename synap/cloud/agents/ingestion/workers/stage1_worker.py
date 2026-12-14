@@ -26,6 +26,13 @@ logger = logging.getLogger(__name__)
 class Stage1Worker(BaseIngestionWorker):
     """Worker for Stage 1 qualification."""
 
+    # See BaseIngestionWorker.WORKER_COUNT_ENV: the env var startup.py reads to
+    # size this stage's fleet; recovery uses it to spot retired workers.
+    # startup.py reads this constant to size the fleet, so the two can no
+    # longer drift.
+    WORKER_COUNT_ENV = "STAGE1_WORKER_COUNT"
+    DEFAULT_WORKER_COUNT = 1
+
     @property
     def tracing_span_name(self) -> str:
         return "ingestion.stage1"
