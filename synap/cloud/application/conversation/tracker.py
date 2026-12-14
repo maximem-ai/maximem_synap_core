@@ -30,6 +30,18 @@ logger = logging.getLogger(__name__)
 NAMESPACE_SESSION = _uuid.NAMESPACE_URL
 
 
+class ConversationOwnershipError(Exception):
+    """A write tried to attach turns to a conversation owned by another user.
+
+    The conversation table is keyed by conversation_id alone, so a second
+    caller reusing an existing id used to have its turns appended to the
+    first user's row — and both could read them back. `ensure_conversation`
+    now refuses the write when the stored row names a different, non-empty
+    user_id. Routes translate this to 403; the fire-and-forget tracking
+    paths log it and drop the turn.
+    """
+
+
 def _coerce_uuid(value: str, namespace: _uuid.UUID = _uuid.NAMESPACE_URL) -> str:
     """Ensure *value* is a valid UUID string.
 
@@ -181,7 +193,42 @@ class ConversationTracker:
         the stored value is blank means a conversation created before that
         collapse existed repairs itself on its next message, without
         clobbering a customer_id that was already correct.
+
+        ⚠ The conflict clause is also where conversation ownership is
+        enforced. The table is keyed by conversation_id alone, so a second
+        user reusing an existing id used to have every turn appended to the
+        first user's row, and both could read them back. Two guards close
+        that:
+
+        The UPDATE only fires when the stored user_id is blank or matches the
+        caller's, so a foreign row is never healed (its scope_path or
+        customer_id never touched) and a blank row is claimed by the first
+        caller to name a user. A blank stored user_id passes rather than
+        raising, for the same backward-compatibility reason the customer_id
+        self-heal exists. The second condition — the one that decides whether
+        anything needs filling — also fires on a blank stored user_id: a
+        legacy row that already carries a path and a customer_id would
+        otherwise never be claimed, and the read-back would accept the blank
+        owner forever.
+
+        When the statement returns no row, either nothing needed healing (the
+        common case for an existing conversation) or a concurrently inserted
+        row claimed the conversation between the caller's first attempt and
+        the conflict. The row is read back and a mismatch raises
+        `ConversationOwnershipError`, so the caller never appends a turn to
+        another user's conversation — including through that race, which the
+        WHERE clause alone cannot see because the message INSERT happens in a
+        separate transaction.
+
+        A blank caller user_id is refused before anything is written. The
+        ownership gates compare the caller's id against the stored row, and a
+        blank caller id would either claim a legacy row or slip past the
+        comparison. Every route that reaches this tracker validates its
+        user_id first; this guard is the backstop for the paths that do not
+        (the gRPC-streamed entry among them).
         """
+        if not (user_id and user_id.strip()):
+            raise ValueError("user_id must not be empty")
         conversation_id = _coerce_uuid(conversation_id)
 
         session_factory = get_session_factory()
@@ -203,9 +250,19 @@ class ConversationTracker:
                                      AND COALESCE(EXCLUDED.customer_id, '') != ''
                                 THEN EXCLUDED.customer_id
                                 ELSE conversation.customer_id
+                            END,
+                            user_id = CASE
+                                WHEN COALESCE(conversation.user_id, '') = ''
+                                     AND COALESCE(EXCLUDED.user_id, '') != ''
+                                THEN EXCLUDED.user_id
+                                ELSE conversation.user_id
                             END
-                        WHERE conversation.scope_path IS NULL
-                           OR COALESCE(conversation.customer_id, '') = ''
+                        WHERE (conversation.user_id IS NULL
+                               OR COALESCE(conversation.user_id, '') = ''
+                               OR conversation.user_id = EXCLUDED.user_id)
+                          AND (conversation.scope_path IS NULL
+                               OR COALESCE(conversation.customer_id, '') = ''
+                               OR COALESCE(conversation.user_id, '') = '')
                     RETURNING (xmax = 0) AS created
                 """),
                 {
@@ -218,6 +275,36 @@ class ConversationTracker:
                 },
             )
             row = result.first()
+
+            # The owner is verified on every path through the upsert, not
+            # only when the conflict update did not fire. When the row has a
+            # NULL scope_path the update DOES fire (the second WHERE arm is
+            # satisfied by the blank path alone), so gating the comparison on
+            # `row is None` let a caller who matched on user_id but named a
+            # different customer keep writing to that row. The read-back
+            # compares both identity columns on every call: a blank on either
+            # side passes, matching the backward-compatibility semantics of
+            # the WHERE clause.
+            stored = await session.execute(
+                text("""
+                    SELECT user_id, customer_id FROM conversation
+                    WHERE conversation_id = :conversation_id
+                """),
+                {"conversation_id": conversation_id},
+            )
+            stored_row = stored.first()
+            if stored_row is not None:
+                stored_user_id, stored_customer_id = stored_row
+                if stored_user_id and user_id and stored_user_id != user_id:
+                    raise ConversationOwnershipError(
+                        "conversation already belongs to a different user"
+                    )
+                if (stored_customer_id and customer_id
+                        and stored_customer_id != customer_id):
+                    raise ConversationOwnershipError(
+                        "conversation already belongs to a different customer"
+                    )
+
             await session.commit()
 
         # A user opening a new conversation is the only sign a REST caller ever
