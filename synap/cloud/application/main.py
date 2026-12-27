@@ -187,6 +187,10 @@ async def lifespan(app: FastAPI):
     # does not support stops the server here with the reason. Cloud: does nothing.
     core_startup.check_at_startup()
 
+    # Core: verify the configured LLM key with a zero-token probe without failing boot.
+    # A missing, placeholder, or rejected key keeps the server up and marks /health 503 not_ready.
+    await core_startup.probe_llm_at_startup()
+
     await init_db()
 
     # Core: a bad memory config file stops the server here. Deliberately outside
@@ -1504,6 +1508,21 @@ async def health():
                     "edition": edition.name,
                     "reason": "These background workers have stopped: " + ", ".join(stopped)
                               + ". The error is in the synap log.",
+                },
+            )
+    # Core: "not ready" (503) when the configured LLM key is missing, a placeholder, or rejected.
+    # Cloud keeps answering ok.
+    if edition.checks_settings_at_start:
+        llm_problem = core_startup.llm_health_problem()
+        if llm_problem:
+            from fastapi.responses import JSONResponse
+
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "status": "not_ready",
+                    "edition": edition.name,
+                    "reason": llm_problem,
                 },
             )
     return {"status": "ok", "edition": edition.name}
