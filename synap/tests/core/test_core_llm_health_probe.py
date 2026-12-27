@@ -17,8 +17,8 @@ class _FakeResponse:
 
 
 class _FakeAsyncClient:
-    def __init__(self, outcome, calls):
-        self._outcome = outcome
+    def __init__(self, outcomes, calls):
+        self._outcomes = list(outcomes) if isinstance(outcomes, list) else [outcomes]
         self._calls = calls
 
     async def __aenter__(self):
@@ -29,9 +29,10 @@ class _FakeAsyncClient:
 
     async def get(self, url, headers=None):
         self._calls.append((url, dict(headers or {})))
-        if isinstance(self._outcome, Exception):
-            raise self._outcome
-        return self._outcome
+        outcome = self._outcomes.pop(0) if len(self._outcomes) > 1 else self._outcomes[0]
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
 
 
 @pytest.fixture(autouse=True)
@@ -86,18 +87,52 @@ def test_missing_or_placeholder_key_marks_health_without_http_call(monkeypatch, 
         assert value not in problem
 
 
-def test_plural_openai_keys_env_is_probed(monkeypatch):
-    calls = _stub_httpx(monkeypatch, _FakeResponse(200))
+def test_plural_openai_keys_env_is_probed_until_a_working_key_is_found(monkeypatch):
+    calls = _stub_httpx(monkeypatch, [_FakeResponse(401), _FakeResponse(200)])
     env = {
         "SYNAP_LLM_PROVIDER": "openai",
-        "OPENAI_API_KEYS": " , sk-first-secret , sk-second",
+        "OPENAI_API_KEYS": " , sk-revoked , sk-working , sk-unused",
         "OPENAI_API_KEY": "sk-fallback",
     }
 
     assert asyncio.run(core_startup.probe_llm_at_startup(env)) is None
+    assert core_startup.llm_health_problem() is None
     assert calls == [
-        ("https://api.openai.com/v1/models", {"Authorization": "Bearer sk-first-secret"})
+        ("https://api.openai.com/v1/models", {"Authorization": "Bearer sk-revoked"}),
+        ("https://api.openai.com/v1/models", {"Authorization": "Bearer sk-working"}),
     ]
+
+
+def test_plural_keys_all_rejected_marks_health_unready(monkeypatch):
+    calls = _stub_httpx(monkeypatch, [_FakeResponse(401), _FakeResponse(403)])
+    env = {
+        "SYNAP_LLM_PROVIDER": "openai",
+        "OPENAI_API_KEYS": "sk-bad-1, sk-bad-2",
+    }
+
+    problem = asyncio.run(core_startup.probe_llm_at_startup(env))
+
+    assert problem is not None
+    assert "HTTP 403" in problem
+    assert "sk-bad-1" not in problem and "sk-bad-2" not in problem
+    assert len(calls) == 2
+
+
+def test_malformed_base_url_logs_setting_name_and_keeps_startup_alive(monkeypatch, caplog):
+    _stub_httpx(monkeypatch, httpx.InvalidURL("Invalid port: 'abc'"))
+    bad_url = "http://localhost:abc/v1"
+    env = {
+        "SYNAP_LLM_PROVIDER": "openai-compatible",
+        "SYNAP_LLM_BASE_URL": bad_url,
+    }
+
+    with caplog.at_level(logging.WARNING, logger="synap.cloud.shared.core_startup"):
+        problem = asyncio.run(core_startup.probe_llm_at_startup(env))
+
+    assert problem is None
+    assert core_startup.llm_health_problem() is None
+    assert "SYNAP_LLM_BASE_URL" in caplog.text
+    assert bad_url not in caplog.text
 
 
 def test_anthropic_probe_uses_x_api_key_header(monkeypatch):
