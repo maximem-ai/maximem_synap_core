@@ -80,6 +80,18 @@ def is_core_ready(body: str) -> bool:
     return isinstance(data, dict) and data.get("edition") == "core" and data.get("status") == "ok"
 
 
+def not_ready_reason(body: str) -> str:
+    """Return the reason from a Synap Core 503 not_ready response, or empty string."""
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return ""
+    if not isinstance(data, dict) or data.get("edition") != "core" or data.get("status") != "not_ready":
+        return ""
+    reason = data.get("reason")
+    return reason.strip() if isinstance(reason, str) else ""
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--file", default="deploy/docker-compose.yml")
@@ -90,7 +102,7 @@ def main() -> None:
     base = ["docker", "compose"] + (["-p", args.project] if args.project else []) + ["-f", args.file]
 
     start, last, last_progress, warned_empty = time.time(), "", 0.0, False
-    warned_health = False
+    warned_health, last_reason = False, ""
     while time.time() - start < args.timeout:
         status, body = health(args.url)
         if status == 200 and is_core_ready(body):
@@ -102,6 +114,11 @@ def main() -> None:
             print('[WARN] /health returned 200 without status "ok" and edition "core". '
                   'Check --url and SYNAP_PORT. Still waiting.', flush=True)
             warned_health = True
+        if status == 503:
+            reason = not_ready_reason(body)
+            if reason and reason != last_reason:
+                print(f"[{int(time.time() - start):>4}s] not ready (503): {reason}", flush=True)
+                last_reason = reason
 
         rows = parse_ps(run(base + ["ps", "-a", "--format", "json"]))
         state = {r.get("Service"): (r.get("State"), r.get("ExitCode"), r.get("Health")) for r in rows}
@@ -131,7 +148,10 @@ def main() -> None:
             last_progress = time.time()
         time.sleep(5)
 
-    print(f"[ERROR] not healthy after {args.timeout}s. Last state: {last}")
+    if last_reason:
+        print(f"[ERROR] not healthy after {args.timeout}s. Last state: {last}. Last reason: {last_reason}")
+    else:
+        print(f"[ERROR] not healthy after {args.timeout}s. Last state: {last}")
     print("RESULT: FAIL timed out waiting for the server")
     print("EXIT CODE: 2")
     sys.exit(2)

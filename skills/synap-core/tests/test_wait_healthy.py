@@ -183,3 +183,69 @@ def test_main_exits_2_on_timeout(wait_mod, capsys, response):
         assert "RESULT: FAIL timed out waiting for the server" in out
         assert "EXIT CODE: 2" in out
         assert "RESULT: PASS" not in out
+
+
+def test_503_reason_is_printed_once_per_distinct_reason_and_on_timeout(wait_mod, capsys):
+    reason_a = "The configured LLM provider (openai) rejected its API key (HTTP 401)."
+    reason_b = "The embedding model is still downloading."
+    responses = [
+        (503, f'{{"status": "not_ready", "edition": "core", "reason": "{reason_a}"}}'),
+        (503, f'{{"status": "not_ready", "edition": "core", "reason": "{reason_a}"}}'),
+        (503, f'{{"status": "not_ready", "edition": "core", "reason": "{reason_b}"}}'),
+    ]
+    clock = [100.0]
+
+    def fake_time():
+        value = clock[0]
+        clock[0] += 1.0
+        return value
+
+    def fake_health(_url):
+        if responses:
+            return responses.pop(0)
+        clock[0] = 200.0
+        return (503, f'{{"status": "not_ready", "edition": "core", "reason": "{reason_b}"}}')
+
+    with patch("time.time", side_effect=fake_time), \
+         patch("time.sleep", return_value=None), \
+         patch.object(wait_mod, "run", return_value="[]"), \
+         patch.object(wait_mod, "health", side_effect=fake_health), \
+         patch("sys.argv", ["wait_healthy.py", "--timeout", "50"]):
+        with pytest.raises(SystemExit) as exc:
+            wait_mod.main()
+
+    assert exc.value.code == 2
+    out = capsys.readouterr().out
+    assert out.count(f"not ready (503): {reason_a}") == 1
+    assert out.count(f"not ready (503): {reason_b}") == 1
+    assert f"Last reason: {reason_b}" in out
+
+
+@pytest.mark.parametrize("body", [
+    "Service Unavailable",
+    "[]",
+    '{"status": "not_ready", "edition": "cloud", "reason": "wrong edition"}',
+    '{"status": "error", "edition": "core", "reason": "wrong status"}',
+    '{"status": "not_ready", "edition": "core", "reason": 123}',
+])
+def test_non_core_or_malformed_503_reason_is_ignored(wait_mod, body):
+    assert wait_mod.not_ready_reason(body) == ""
+
+
+def test_503_reason_then_200_ready_succeeds(wait_mod, capsys):
+    reason = "The embedding model and the spaCy model are still downloading."
+    responses = [
+        (503, f'{{"status": "not_ready", "edition": "core", "reason": "{reason}"}}'),
+        (200, '{"status": "ok", "edition": "core"}'),
+    ]
+    with patch.object(wait_mod, "health", side_effect=responses), \
+         patch.object(wait_mod, "run", return_value="[]"), \
+         patch("time.sleep", return_value=None), \
+         patch("sys.argv", ["wait_healthy.py", "--timeout", "30"]):
+        with pytest.raises(SystemExit) as exc:
+            wait_mod.main()
+
+    assert exc.value.code == 0
+    out = capsys.readouterr().out
+    assert f"not ready (503): {reason}" in out
+    assert out.endswith("RESULT: PASS\nEXIT CODE: 0\n")
