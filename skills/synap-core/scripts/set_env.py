@@ -59,13 +59,14 @@ def refuse(msg: str) -> None:
 
 
 def set_line(lines: list[str], key: str, value: str) -> list[str]:
-    """Replace `KEY=...`, else un-comment `# KEY=...`, else append."""
+    """Replace every `KEY=...` (Compose reads the last), else un-comment `# KEY=...`, else append."""
     active = re.compile(rf"^\s*{re.escape(key)}=")
     commented = re.compile(rf"^\s*#\s*{re.escape(key)}=")
-    for i, line in enumerate(lines):
-        if active.match(line):
+    found = [i for i, line in enumerate(lines) if active.match(line)]
+    if found:
+        for i in found:
             lines[i] = f"{key}={value}"
-            return lines
+        return lines
     for i, line in enumerate(lines):
         if commented.match(line):
             lines[i] = f"{key}={value}"
